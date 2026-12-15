@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+
+- Inline PTX vector pack/unpack `mov.b16`/`mov.b32`/`mov.b64` (`mov.b32 {lo, hi}, %2;` and `mov.b32 %0, {b0, b1, b2, b3};`) with `.reg`-declared temporaries inside `{...}` vector operands, and `.reg` directives skipped by `nvptx_convergence` so per-thread blocks unroll cleanly.
+- Inline PTX FP8 and NVFP4 conversions: `cvt.rn.f16x2.e4m3x2` with 16-bit `"h"` or 32-bit `"r"` inputs, `cvt.rn.f16x2.e5m2x2`, `cvt.rn.f16x2.e2m1x2`, and `cvt.rn.satfinite.e2m1x2.f32` (exact round-to-nearest-even boundaries and finite saturation).
+- Inline PTX `cvta` (`cvta.to.shared`, `cvta.shared`, `cvta.to.global`, `cvta.global` in `.u32` and `.u64`), including peeling `cvta.to.shared` in `sharedPtr` and untagging mixed-address-space pointers.
+- Programmatic Dependent Launch (`sm_90+`): device intrinsics `cudaGridDependencySynchronize()` and `cudaTriggerProgrammaticLaunchCompletion()`, inline PTX `griddepcontrol.wait` and `griddepcontrol.launch_dependents`, the remaining `cudaLaunchAttributeValue` union members (`programmaticStreamSerializationAllowed`, `clusterSchedulingPolicyPreference`, `syncPolicy`, `programmaticEvent`), and argument type conversion in `cudaLaunchKernelEx` before forwarding to `cudaLaunchKernelExC`.
+
 ## 1.3.0
 
 - Removed `MVCC_PORTABLE_NUMERICS`. Its NVIDIA tensor-core rounding ran f16/bf16 `mma.sync` on the ALUs, about 80 times slower than `matmul2d`. Code that needs the same bits as an NVIDIA GPU keeps its tensor-core sums exact instead (README.md).
