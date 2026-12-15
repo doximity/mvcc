@@ -2,8 +2,8 @@ class CudaMvcc < Formula
   desc "CUDA C++ compiler and runtime for Apple silicon"
   homepage "https://github.com/doximity/mvcc"
   # brew-stable:begin
-  url "https://github.com/doximity/mvcc/releases/download/v1.3.0/mvcc-1.3.0-macos-arm64.tar.gz"
-  sha256 "6644c7a28ea63fb8b925812907fb65f4225db1423b0460228fc27e7d0478c490"
+  url "https://github.com/doximity/mvcc/releases/download/v1.4.0/mvcc-1.4.0-macos-arm64.tar.gz"
+  sha256 "3cfb6e2f86c1b36772a217425f357eea8cec2a39b751f04f02692a6168cad18f"
   # brew-stable:end
   license "Apache-2.0"
 
