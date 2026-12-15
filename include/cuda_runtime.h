@@ -119,10 +119,14 @@ template <class T>
 static inline cudaError_t cudaLaunchKernel(const T* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem = 0, cudaStream_t stream = 0) {
   return ::cudaLaunchKernel((const void*)func, gridDim, blockDim, args, sharedMem, stream);
 }
+template <typename... ExpTypes>
+static inline cudaError_t __mvcc_launch_kernel_ex(const cudaLaunchConfig_t* config, const void* func, ExpTypes... args) {
+  void* pArgs[] = {(void*)&args..., nullptr};
+  return ::cudaLaunchKernelExC(config, func, pArgs);
+}
 template <typename... ExpTypes, typename... ActTypes>
 static inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, void (*kernel)(ExpTypes...), ActTypes&&... args) {
-  void* pArgs[] = {(void*)&args..., nullptr};
-  return ::cudaLaunchKernelExC(config, (const void*)kernel, pArgs);
+  return __mvcc_launch_kernel_ex<ExpTypes...>(config, (const void*)kernel, static_cast<ActTypes&&>(args)...);
 }
 template <class T>
 static inline cudaError_t cudaStreamAttachMemAsync(cudaStream_t, T*, size_t = 0, unsigned int = cudaMemAttachSingle) { return cudaSuccess; }

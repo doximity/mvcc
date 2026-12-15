@@ -432,6 +432,175 @@ static void test_e4m3x2() {
   CK(cudaFree(d)); CK(cudaFree(o));
 }
 
+// ------------------------------------------------------------------ mov pack/unpack, e4m3x2/e5m2x2/e2m1x2, cvta, PDL
+__global__ void ptx_pack_fp4_kernel(const uint32_t* in_u32, const float* in_f32, uint32_t* out_e4m3_h,
+                                    uint32_t* out_e4m3_h16, uint32_t* out_e5m2_h, uint32_t* out_e2m1_h,
+                                    uint32_t* out_e2m1_pack, uint64_t* out_u64, int* out_cvta, int64_t n) {
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint32_t w = in_u32[i];
+
+  // mov.b32 {lo, hi}, %2 + cvt.rn.f16x2.e4m3x2
+  uint32_t h0, h1;
+  asm("{\n"
+      "  .reg .b16 lo, hi;\n"
+      "  mov.b32 {lo, hi}, %2;\n"
+      "  cvt.rn.f16x2.e4m3x2 %0, lo;\n"
+      "  cvt.rn.f16x2.e4m3x2 %1, hi;\n"
+      "}\n"
+      : "=r"(h0), "=r"(h1) : "r"(w));
+  out_e4m3_h[i * 2 + 0] = h0;
+  out_e4m3_h[i * 2 + 1] = h1;
+
+  // "h" 16-bit operand directly to cvt.rn.f16x2.e4m3x2 and e5m2x2
+  const uint16_t b2 = (uint16_t)(w & 0xffffu);
+  uint32_t h16 = 0, h52 = 0;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h16) : "h"(b2));
+  asm("cvt.rn.f16x2.e5m2x2 %0, %1;\n" : "=r"(h52) : "h"(b2));
+  out_e4m3_h16[i] = h16;
+  out_e5m2_h[i] = h52;
+
+  // mov.b32 {b0, b1, b2, b3}, %4 + 4x cvt.rn.f16x2.e2m1x2
+  uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  asm("{\n"
+      "  .reg .b8 b0, b1, b2, b3;\n"
+      "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "  cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+      "}\n"
+      : "=r"(e0), "=r"(e1), "=r"(e2), "=r"(e3) : "r"(w));
+  out_e2m1_h[i * 4 + 0] = e0;
+  out_e2m1_h[i * 4 + 1] = e1;
+  out_e2m1_h[i * 4 + 2] = e2;
+  out_e2m1_h[i * 4 + 3] = e3;
+
+  // 4x cvt.rn.satfinite.e2m1x2.f32 + mov.b32 %0, {b0, b1, b2, b3}
+  const float* f = in_f32 + i * 8;
+  uint32_t packed = 0;
+  asm("{\n"
+      "  .reg .b8 b0, b1, b2, b3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+      "  mov.b32 %0, {b0, b1, b2, b3};\n"
+      "}\n"
+      : "=r"(packed)
+      : "f"(f[0]), "f"(f[1]), "f"(f[2]), "f"(f[3]), "f"(f[4]), "f"(f[5]), "f"(f[6]), "f"(f[7]));
+  out_e2m1_pack[i] = packed;
+
+  // mov.b64 unpack + repack
+  const uint64_t q = ((uint64_t)w << 32) | (w ^ 0x5a5a5a5au);
+  uint64_t q_out = 0;
+  asm("{\n"
+      "  .reg .b32 lo, hi;\n"
+      "  mov.b64 {lo, hi}, %1;\n"
+      "  mov.b64 %0, {hi, lo};\n"
+      "}\n"
+      : "=l"(q_out) : "l"(q));
+  out_u64[i] = q_out;
+
+  // cvta.to.shared.u32: stride between adjacent shared elements must match sizeof(int)
+  __shared__ int sm[32];
+  if (threadIdx.x < 32) sm[threadIdx.x] = (int)threadIdx.x * 7 + 1;
+  __syncthreads();
+  uint32_t a0 = 0, a1 = 0;
+  asm volatile("cvta.to.shared.u32 %0, %1;\n" : "=r"(a0) : "l"(&sm[0]));
+  asm volatile("cvta.to.shared.u32 %0, %1;\n" : "=r"(a1) : "l"(&sm[5]));
+  if (i == 0) *out_cvta = (int)(a1 - a0);
+}
+static uint16_t e2m1_to_f16_bits(uint8_t nib) {
+  static const uint16_t mag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+  return (uint16_t)(mag[nib & 7u] | ((nib & 8u) << 12));
+}
+static uint8_t f32_to_e2m1_ref(float v) {
+  uint32_t bits; memcpy(&bits, &v, 4);
+  const uint8_t sign = (uint8_t)((bits >> 28) & 8u);
+  const float a = fabsf(v);
+  uint8_t c = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
+            : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
+  return sign | c;
+}
+static void test_ptx_pack_fp4_pdl() {
+  const int n = 256;
+  std::vector<uint32_t> in_u32(n);
+  std::vector<float> in_f32(n * 8);
+  // Cover all 256 byte values in every lane, plus exact E2M1 rounding boundaries and saturation.
+  const float probes[] = {-100.f, -6.f, -5.f, -3.5f, -2.5f, -1.75f, -1.25f, -0.75f, -0.25f, -0.0f,
+                          0.0f, 0.25f, 0.26f, 0.74f, 0.75f, 1.25f, 1.26f, 1.74f, 1.75f, 2.5f, 2.51f, 3.49f, 3.5f, 5.0f, 5.01f, 100.f};
+  const int np = (int)(sizeof(probes) / sizeof(probes[0]));
+  for (int i = 0; i < n; ++i) {
+    uint8_t b0 = (uint8_t)i, b1 = (uint8_t)(i * 37 + 13), b2 = (uint8_t)(255 - i), b3 = (uint8_t)(i * 73 + 5);
+    in_u32[i] = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+    for (int j = 0; j < 8; ++j) in_f32[i * 8 + j] = probes[(i * 8 + j) % np];
+  }
+  uint32_t *du, *de4, *de4h, *de5, *de2, *dpk; float* df; uint64_t* dq; int* dcv;
+  CK(cudaMalloc(&du, n * 4)); CK(cudaMalloc(&df, n * 8 * 4));
+  CK(cudaMalloc(&de4, n * 8)); CK(cudaMalloc(&de4h, n * 4)); CK(cudaMalloc(&de5, n * 4));
+  CK(cudaMalloc(&de2, n * 16)); CK(cudaMalloc(&dpk, n * 4)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&dcv, 4));
+  CK(cudaMemcpy(du, in_u32.data(), n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(df, in_f32.data(), n * 8 * 4, cudaMemcpyHostToDevice));
+
+  // Launch through cudaLaunchKernelEx with ProgrammaticStreamSerialization and int -> int64_t arg conversion.
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3((n + 31) / 32);
+  cfg.blockDim = dim3(32);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = 0;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  CK(cudaLaunchKernelEx(&cfg, ptx_pack_fp4_kernel, du, df, de4, de4h, de5, de2, dpk, dq, dcv, n));
+
+  std::vector<uint32_t> ge4(n * 2), ge4h(n), ge5(n), ge2(n * 4), gpk(n);
+  std::vector<uint64_t> gq(n);
+  int gcv = 0;
+  CK(cudaMemcpy(ge4.data(), de4, n * 8, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(ge4h.data(), de4h, n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(ge5.data(), de5, n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(ge2.data(), de2, n * 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(gpk.data(), dpk, n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(gq.data(), dq, n * 8, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&gcv, dcv, 4, cudaMemcpyDeviceToHost));
+
+  int bad = 0;
+  for (int i = 0; i < n; ++i) {
+    const uint32_t w = in_u32[i];
+    const uint32_t w0 = (uint32_t)e4m3_to_f16_bits((uint8_t)w) | ((uint32_t)e4m3_to_f16_bits((uint8_t)(w >> 8)) << 16);
+    const uint32_t w1 = (uint32_t)e4m3_to_f16_bits((uint8_t)(w >> 16)) | ((uint32_t)e4m3_to_f16_bits((uint8_t)(w >> 24)) << 16);
+    if (ge4[i * 2 + 0] != w0 || ge4[i * 2 + 1] != w1 || ge4h[i] != w0) ++bad;
+    const uint32_t w5 = ((uint32_t)(uint8_t)w << 8) | ((uint32_t)(uint8_t)(w >> 8) << 24);
+    if (ge5[i] != w5) ++bad;
+    for (int b = 0; b < 4; ++b) {
+      const uint8_t by = (uint8_t)(w >> (b * 8));
+      const uint32_t we = (uint32_t)e2m1_to_f16_bits(by & 0xfu) | ((uint32_t)e2m1_to_f16_bits(by >> 4) << 16);
+      if (ge2[i * 4 + b] != we) ++bad;
+    }
+    uint32_t wp = 0;
+    for (int b = 0; b < 4; ++b) {
+      uint8_t lo = f32_to_e2m1_ref(in_f32[i * 8 + b * 2 + 0]);
+      uint8_t hi = f32_to_e2m1_ref(in_f32[i * 8 + b * 2 + 1]);
+      wp |= (uint32_t)(lo | (hi << 4)) << (b * 8);
+    }
+    if (gpk[i] != wp) ++bad;
+    const uint64_t wq = ((uint64_t)(w ^ 0x5a5a5a5au) << 32) | (uint64_t)w;
+    if (gq[i] != wq) ++bad;
+  }
+  if (gcv != 5 * (int)sizeof(int)) ++bad;
+  report("mov pack/unpack, e4m3/e5m2/e2m1, cvta, PDL", bad, n * 9 + 1);
+  CK(cudaFree(du)); CK(cudaFree(df)); CK(cudaFree(de4)); CK(cudaFree(de4h)); CK(cudaFree(de5));
+  CK(cudaFree(de2)); CK(cudaFree(dpk)); CK(cudaFree(dq)); CK(cudaFree(dcv));
+}
+
 int main() {
   printf("intrinsics tests\n");
   test_warp();
@@ -443,6 +612,7 @@ int main() {
   test_unaligned();
   test_prefetch();
   test_e4m3x2();
+  test_ptx_pack_fp4_pdl();
   CK(cudaDeviceSynchronize());
   if (failures) { printf("%d FAILED\n", failures); return 1; }
   printf("all ok\n");

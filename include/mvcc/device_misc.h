@@ -32,6 +32,12 @@ static __device__ __forceinline__ bool __isLocal(const void* p) { return __nvvm_
 static __device__ __forceinline__ void __nanosleep(unsigned int) {}
 #endif
 
+// Programmatic dependent launch (sm_90+): Metal strictly serializes dispatches on a stream, so the
+// predecessor has already completed and flushed before this kernel starts, and the successor cannot
+// begin early; both intrinsics are therefore valid no-ops.
+static __device__ __forceinline__ void cudaGridDependencySynchronize() {}
+static __device__ __forceinline__ void cudaTriggerProgrammaticLaunchCompletion() {}
+
 // Byte / half-word dot products (sm_61+ __dp4a / __dp2a). Plain arithmetic: the emitter lowers it as such.
 static __device__ __forceinline__ int __dp4a(int a, int b, int c) {
   return c + (int)(signed char)(a) * (int)(signed char)(b) + (int)(signed char)(a >> 8) * (int)(signed char)(b >> 8)

@@ -572,6 +572,17 @@ inline half e4m3_to_half(uint b) {
   return h;
 }
 inline half e5m2_to_half(uint b) { return as_type<half>((ushort)((b & 0xffu) << 8)); }
+constant constexpr ushort kE2m1HalfMag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+inline half e2m1_to_half(uint nib) {
+  return as_type<half>((ushort)(kE2m1HalfMag[nib & 7u] | ((nib & 8u) << 12)));
+}
+inline uint f32_to_e2m1(float v) {
+  uint sign = (as_type<uint>(v) >> 28) & 8u;
+  float a = fabs(v);
+  uint code = a <= 0.25f ? 0u : a < 0.75f ? 1u : a <= 1.25f ? 2u : a < 1.75f ? 3u
+            : a <= 2.5f  ? 4u : a < 3.5f  ? 5u : a <= 5.0f  ? 6u : 7u;
+  return sign | code;
+}
 inline uint2 e4m3x4_to_half2x2(uint v) {
   return uint2(pack_half2(e4m3_to_half(v), e4m3_to_half(v >> 8)), pack_half2(e4m3_to_half(v >> 16), e4m3_to_half(v >> 24)));
 }

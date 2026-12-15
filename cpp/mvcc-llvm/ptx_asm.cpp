@@ -63,15 +63,19 @@ bool parseOperand(Lexer& L, PtxOperand& op, std::string& err) {
   if (c == '{') {
     L.i++;
     op.kind = PtxOperand::Vec;
+    bool allReg = true;
     while (true) {
       PtxOperand e;
       if (!parseOperand(L, e, err)) return false;
-      if (e.kind != PtxOperand::Reg) { err = "vector operand must contain registers"; return false; }
-      op.regs.push_back(e.reg);
+      if (e.kind != PtxOperand::Reg && e.kind != PtxOperand::Named) { err = "vector operand must contain registers"; return false; }
+      if (e.kind == PtxOperand::Reg) op.regs.push_back(e.reg);
+      else allReg = false;
+      op.elems.push_back(std::move(e));
       if (L.accept(',')) continue;
       if (L.accept('}')) break;
       err = "expected , or } in vector operand"; return false;
     }
+    if (!allReg) op.regs.clear();
     return true;
   }
   if (isdigit((unsigned char)c) || c == '-') {
@@ -139,7 +143,7 @@ bool parsePtxAsm(const std::string& text, std::vector<PtxInstr>& out, std::strin
 bool ptxIsPerThreadAlu(const std::string& m) {
   static const char* const names[] = {
     "add", "sub", "mul", "mad", "mul24", "mad24", "sad", "div", "rem", "abs", "neg", "min", "max", "fma", "rcp", "sqrt",
-    "rsqrt", "sin", "cos", "lg2", "ex2", "tanh", "copysign", "testp", "cvt", "mov", "and", "or", "xor", "not", "cnot",
+    "rsqrt", "sin", "cos", "lg2", "ex2", "tanh", "copysign", "testp", "cvt", "cvta", "mov", "and", "or", "xor", "not", "cnot",
     "lop3", "shf", "shl", "shr", "bfe", "bfi", "bfind", "brev", "clz", "popc", "prmt", "fns", "set", "setp", "selp", "slct",
   };
   for (const char* n : names) if (m == n) return true;
