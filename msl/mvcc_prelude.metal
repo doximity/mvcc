@@ -583,6 +583,13 @@ inline uint f32_to_e2m1(float v) {
             : a <= 2.5f  ? 4u : a < 3.5f  ? 5u : a <= 5.0f  ? 6u : 7u;
   return sign | code;
 }
+inline float ue4m3_to_float(uint b) { return (float)e4m3_to_half(b & 0x7fu); }
+inline float ue8m0_to_float(uint b) {
+  uint e = b & 0xffu;
+  if (e == 0xffu) return as_type<float>(0x7fc00000u);
+  return as_type<float>(e == 0u ? 0x00400000u : (e << 23));
+}
+inline uint e2m1x2_to_half2(uint nibs) { return pack_half2(e2m1_to_half(nibs), e2m1_to_half(nibs >> 4)); }
 inline uint2 e4m3x4_to_half2x2(uint v) {
   return uint2(pack_half2(e4m3_to_half(v), e4m3_to_half(v >> 8)), pack_half2(e4m3_to_half(v >> 16), e4m3_to_half(v >> 24)));
 }
@@ -645,6 +652,205 @@ inline void __mvcc_mma_m16n8k32_f32_e4m3_e4m3_f32(thread uint4& d, uint4 a, uint
 inline void __mvcc_mma_m16n8k32_f32_e5m2_e5m2_f32(thread uint4& d, uint4 a, uint2 b, uint4 c, uint lane) {
   float2 t, bo; mvcc_detail::mma_16x8x32_via_half(t, bo, a, b, lane, [](uint v) { return mvcc_detail::e5m2x4_to_half2x2(v); });
   d = mvcc_detail::add_c_f32(t, bo, c);
+}
+// SM120 block-scaled NVFP4 / MXF4 warp-level mma.sync (m16n8k64, scale_vec::4X or scale_vec::2X):
+// Each 16-element K-block is exact in half -> float32 via simdgroup_multiply_accumulate, then scaled in float32.
+namespace mvcc_detail {
+template <typename SF>
+inline void mma_16x8x64_e2m1_scaled(thread uint4& d, uint4 a, uint2 b, uint4 c,
+                                    uint scaleA, uint bidA, uint tidA,
+                                    uint scaleB, uint bidB, uint tidB,
+                                    bool is2x, uint lane, SF decodeSF) {
+  uint gid = lane >> 2, tid = lane & 3u;
+  uint sfa_t = simd_shuffle(scaleA, (ushort)((gid << 2) | ((tidA & 1u) << 1)));
+  uint sfa_b = simd_shuffle(scaleA, (ushort)((gid << 2) | ((tidA & 1u) << 1) | 1u));
+  uint col0 = tid << 1, col1 = col0 | 1u;
+  uint sfb_0 = simd_shuffle(scaleB, (ushort)((col0 << 2) | (tidB & 3u)));
+  uint sfb_1 = simd_shuffle(scaleB, (ushort)((col1 << 2) | (tidB & 3u)));
+  float2 acc_t = float2(0.f), acc_b = float2(0.f);
+  uint sh = tid * 8u;
+  for (uint kb = 0u; kb < 4u; ++kb) {
+    uint ax = (kb < 2u) ? a.x : a.z;
+    uint ay = (kb < 2u) ? a.y : a.w;
+    uint bx = (kb < 2u) ? b.x : b.y;
+    ushort l0 = (ushort)((gid << 2) | ((kb & 1u) << 1));
+    ushort l1 = (ushort)(l0 | 1u);
+    uint a00 = e2m1x2_to_half2(simd_shuffle(ax, l0) >> sh);
+    uint a10 = e2m1x2_to_half2(simd_shuffle(ay, l0) >> sh);
+    uint a01 = e2m1x2_to_half2(simd_shuffle(ax, l1) >> sh);
+    uint a11 = e2m1x2_to_half2(simd_shuffle(ay, l1) >> sh);
+    uint b0  = e2m1x2_to_half2(simd_shuffle(bx, l0) >> sh);
+    uint b1  = e2m1x2_to_half2(simd_shuffle(bx, l1) >> sh);
+    float2 kt, kb_d;
+    mma_16x8x16<half>(kt, kb_d, uint4(a00, a10, a01, a11), uint2(b0, b1), lane);
+    uint biA = is2x ? ((bidA & 2u) + (kb >> 1)) : kb;
+    uint biB = is2x ? ((bidB & 2u) + (kb >> 1)) : kb;
+    float sat = decodeSF(sfa_t >> (biA * 8u));
+    float sab = decodeSF(sfa_b >> (biA * 8u));
+    float sb0 = decodeSF(sfb_0 >> (biB * 8u));
+    float sb1 = decodeSF(sfb_1 >> (biB * 8u));
+    acc_t += kt   * float2(sat * sb0, sat * sb1);
+    acc_b += kb_d * float2(sab * sb0, sab * sb1);
+  }
+  d = add_c_f32(acc_t, acc_b, c);
+}
+}  // namespace mvcc_detail
+inline void __mvcc_mma_m16n8k64_f32_e2m1_e2m1_f32_ue4m3(thread uint4& d, uint4 a, uint2 b, uint4 c,
+                                                        uint sa, uint bidA, uint tidA,
+                                                        uint sb, uint bidB, uint tidB, bool is2x, uint lane) {
+  mvcc_detail::mma_16x8x64_e2m1_scaled(d, a, b, c, sa, bidA, tidA, sb, bidB, tidB, is2x, lane,
+                                       [](uint x) { return mvcc_detail::ue4m3_to_float(x); });
+}
+inline void __mvcc_mma_m16n8k64_f32_e2m1_e2m1_f32_ue8m0(thread uint4& d, uint4 a, uint2 b, uint4 c,
+                                                        uint sa, uint bidA, uint tidA,
+                                                        uint sb, uint bidB, uint tidB, bool is2x, uint lane) {
+  mvcc_detail::mma_16x8x64_e2m1_scaled(d, a, b, c, sa, bidA, tidA, sb, bidB, tidB, is2x, lane,
+                                       [](uint x) { return mvcc_detail::ue8m0_to_float(x); });
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------
+// Blackwell tcgen05 (5th-gen TensorCore TMEM emulation) & CTA mbarrier helpers.
+// TMEM is a 128-lane x 512-column grid of 32-bit cells backed at the upper 256 KiB of each CTA's 512 KiB spill slot.
+// ---------------------------------------------------------------------------------------------------------------
+#if MVCC_NEED_tcgen05
+inline void __mvcc_mbar_init(__MVCC_SMEM uchar* p, uint count) {
+  __MVCC_SMEM atomic_uint* w = (__MVCC_SMEM atomic_uint*)p;
+  atomic_store_explicit(w + 1, count & 0x7fffffffu, memory_order_relaxed);
+  atomic_store_explicit(w, count & 0x7fffffffu, memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+}
+inline uint __mvcc_mbar_arrive(__MVCC_SMEM uchar* p, uint n) {
+  __MVCC_SMEM atomic_uint* w = (__MVCC_SMEM atomic_uint*)p;
+  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+  uint expected = atomic_load_explicit(w + 1, memory_order_relaxed);
+  uint old = atomic_load_explicit(w, memory_order_relaxed);
+  if (expected == 0u) {
+    atomic_fetch_xor_explicit(w, 0x80000000u, memory_order_relaxed);
+    return old;
+  }
+  while (true) {
+    uint phase = old & 0x80000000u;
+    uint rem = old & 0x7fffffffu;
+    uint next = (rem <= n) ? ((phase ^ 0x80000000u) | (expected & 0x7fffffffu)) : (phase | (rem - n));
+    if (atomic_compare_exchange_weak_explicit(w, &old, next, memory_order_relaxed, memory_order_relaxed))
+      return old;
+  }
+}
+inline bool __mvcc_mbar_try_wait_parity(__MVCC_SMEM uchar* p, uint parity) {
+  __MVCC_SMEM atomic_uint* w = (__MVCC_SMEM atomic_uint*)p;
+  uint cur = atomic_load_explicit(w, memory_order_relaxed);
+  bool done = ((cur >> 31) != (parity & 1u));
+  if (done) atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+  return done;
+}
+// PTX ISA 8.7 shared-memory descriptor (K-major core matrices + optional 32B/64B/128B Swizzle<B,4,3>).
+inline uint __mvcc_tcgen05_smem_off(ulong desc, uint row, uint byte_in_row) {
+  uint start = (uint)((desc & 0x3fffu) << 4);
+  uint lbo = (uint)(((desc >> 16) & 0x3fffu) << 4);
+  uint sbo = (uint)(((desc >> 32) & 0x3fffu) << 4);
+  uint base = (uint)((desc >> 49) & 7u);
+  uint swz = (uint)((desc >> 61) & 7u);
+  uint rb = row >> 3, ri = row & 7u;
+  if (swz == 0u) {
+    uint kc = byte_in_row >> 4, ki = byte_in_row & 15u;
+    return start + rb * sbo + ri * 16u + kc * lbo + ki;
+  }
+  uint B = (swz == 6u) ? 1u : (swz == 4u) ? 2u : 3u;
+  uint atom_w = 16u << B;
+  uint atom_k = byte_in_row / atom_w;
+  uint in_k = byte_in_row % atom_w;
+  uint addr = start + rb * sbo + ri * atom_w + atom_k * lbo + in_k;
+  uint mask = (1u << B) - 1u;
+  return addr ^ ((((addr >> 7) ^ base) & mask) << 4);
+}
+// mcast_mode: 0 = none, 1 = warpx4 (32x128b), 2 = warpx2::01_23 (64x128b), 3 = warpx2::02_13 (64x128b)
+inline void __mvcc_tcgen05_cp(__MVCC_SMEM uint* tmem, __MVCC_SMEM uchar* smem,
+                              uint taddr, ulong s_desc, uint rows, uint cols_u32, uint mcast_mode) {
+  uint base_lane = (taddr >> 16) & 0x7fu;
+  uint base_col = taddr & 0x1ffu;
+  for (uint r = 0u; r < rows; ++r) {
+    for (uint c = 0u; c < cols_u32; c += 4u) {
+      uint off = __mvcc_tcgen05_smem_off(s_desc, r, c * 4u);
+      uint4 w = *(__MVCC_SMEM const uint4*)(smem + off);
+      if (mcast_mode == 1u) {
+        for (uint b = 0u; b < 4u; ++b) {
+          uint idx = (((base_lane + b * 32u + r) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+          tmem[idx + 0u] = w.x; tmem[idx + 1u] = w.y; tmem[idx + 2u] = w.z; tmem[idx + 3u] = w.w;
+        }
+      } else if (mcast_mode == 2u) {
+        uint half_r = r >> 5, r_in = r & 31u;
+        uint b0 = half_r * 64u, b1 = b0 + 32u;
+        uint idx0 = (((base_lane + b0 + r_in) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+        uint idx1 = (((base_lane + b1 + r_in) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+        tmem[idx0 + 0u] = w.x; tmem[idx0 + 1u] = w.y; tmem[idx0 + 2u] = w.z; tmem[idx0 + 3u] = w.w;
+        tmem[idx1 + 0u] = w.x; tmem[idx1 + 1u] = w.y; tmem[idx1 + 2u] = w.z; tmem[idx1 + 3u] = w.w;
+      } else if (mcast_mode == 3u) {
+        uint half_r = r >> 5, r_in = r & 31u;
+        uint b0 = half_r * 32u, b1 = b0 + 64u;
+        uint idx0 = (((base_lane + b0 + r_in) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+        uint idx1 = (((base_lane + b1 + r_in) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+        tmem[idx0 + 0u] = w.x; tmem[idx0 + 1u] = w.y; tmem[idx0 + 2u] = w.z; tmem[idx0 + 3u] = w.w;
+        tmem[idx1 + 0u] = w.x; tmem[idx1 + 1u] = w.y; tmem[idx1 + 2u] = w.z; tmem[idx1 + 3u] = w.w;
+      } else {
+        uint idx = (((base_lane + r) & 0x7fu) * 512u) + ((base_col + c) & 0x1ffu);
+        tmem[idx + 0u] = w.x; tmem[idx + 1u] = w.y; tmem[idx + 2u] = w.z; tmem[idx + 3u] = w.w;
+      }
+    }
+  }
+}
+inline float __mvcc_e2m1_dot16(uint2 a_blk, uint2 b_blk) {
+  float s = 0.f;
+  uint ax = a_blk.x, bx = b_blk.x;
+  for (uint i = 0u; i < 8u; ++i) {
+    s += (float)mvcc_detail::e2m1_to_half(ax >> (i * 4u)) * (float)mvcc_detail::e2m1_to_half(bx >> (i * 4u));
+  }
+  uint ay = a_blk.y, by = b_blk.y;
+  for (uint i = 0u; i < 8u; ++i) {
+    s += (float)mvcc_detail::e2m1_to_half(ay >> (i * 4u)) * (float)mvcc_detail::e2m1_to_half(by >> (i * 4u));
+  }
+  return s;
+}
+inline void __mvcc_tcgen05_mma_mxf4nvf4(__MVCC_SMEM uint* tmem, __MVCC_SMEM uchar* smem,
+                                        uint d_tmem, ulong a_desc, ulong b_desc, uint idesc,
+                                        uint sfa_tmem, uint sfb_tmem, bool enable_d, bool is_2x) {
+  uint N = ((idesc >> 17) & 0x3fu) << 3;
+  uint M = ((idesc >> 27) & 3u) << 7;
+  if (M == 0u) M = ((idesc >> 24) & 0x1fu) << 4;
+  uint k_bits = (((idesc >> 3) & 1u) << 1) | ((idesc >> 31) & 1u);
+  uint K = (k_bits == 2u) ? 128u : (k_bits == 1u) ? 96u : 64u;
+  uint stype = (idesc >> 23) & 3u;  // 0 = ue4m3, 1 = ue8m0
+  uint sfa_id = (idesc >> 29) & 3u;
+  uint sfb_id = (idesc >> 4) & 3u;
+  bool sfa_128 = (((idesc >> 27) & 3u) != 0u) && (((idesc >> 26) & 1u) != 0u);
+  bool neg = ((((idesc >> 13) ^ (idesc >> 14)) & 1u) != 0u);
+  uint d_lane = (d_tmem >> 16) & 0x7fu, d_col = d_tmem & 0x1ffu;
+  uint sfa_lane = (sfa_tmem >> 16) & 0x7fu, sfa_col = sfa_tmem & 0x1ffu;
+  uint sfb_lane = (sfb_tmem >> 16) & 0x7fu, sfb_col = sfb_tmem & 0x1ffu;
+  uint n_k16 = K >> 4;
+  for (uint m = 0u; m < M; ++m) {
+    uint sfa_word = sfa_128
+        ? tmem[((sfa_lane + m) & 0x7fu) * 512u + (sfa_col & 0x1ffu)]
+        : tmem[((sfa_lane + (m & 31u)) & 0x7fu) * 512u + ((sfa_col + (m >> 5)) & 0x1ffu)];
+    for (uint n = 0u; n < N; ++n) {
+      uint sfb_word = tmem[((sfb_lane + (n & 31u)) & 0x7fu) * 512u + ((sfb_col + (n >> 5)) & 0x1ffu)];
+      uint d_idx = ((d_lane + m) & 0x7fu) * 512u + ((d_col + n) & 0x1ffu);
+      float acc = enable_d ? as_type<float>(tmem[d_idx]) : 0.f;
+      for (uint kb = 0u; kb < n_k16; ++kb) {
+        uint2 a_blk = *(__MVCC_SMEM const uint2*)(smem + __mvcc_tcgen05_smem_off(a_desc, m, kb * 8u));
+        uint2 b_blk = *(__MVCC_SMEM const uint2*)(smem + __mvcc_tcgen05_smem_off(b_desc, n, kb * 8u));
+        uint biA = is_2x ? ((sfa_id & 2u) + (kb >> 1)) : (kb & 3u);
+        uint biB = is_2x ? ((sfb_id & 2u) + (kb >> 1)) : (kb & 3u);
+        uint ba = (sfa_word >> (biA * 8u)) & 0xffu;
+        uint bb = (sfb_word >> (biB * 8u)) & 0xffu;
+        float sa = (stype == 1u) ? mvcc_detail::ue8m0_to_float(ba) : mvcc_detail::ue4m3_to_float(ba);
+        float sb = (stype == 1u) ? mvcc_detail::ue8m0_to_float(bb) : mvcc_detail::ue4m3_to_float(bb);
+        float prod = __mvcc_e2m1_dot16(a_blk, b_blk) * (sa * sb);
+        acc += neg ? -prod : prod;
+      }
+      tmem[d_idx] = as_type<uint>(acc);
+    }
+  }
 }
 #endif
 

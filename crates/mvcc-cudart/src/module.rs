@@ -61,6 +61,8 @@ pub struct KernelAbi {
     pub zero_page: bool,
     #[serde(default)]
     pub lock_page: bool,
+    #[serde(default)]
+    pub tmem: bool,
     /// Lowered device cudaGraphLaunch sites: byte offsets of exec handles in the param block (call order).
     #[serde(default)]
     pub device_graph_launch_exec_offsets: Vec<u32>,

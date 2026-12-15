@@ -68,7 +68,11 @@ def headers():
 
 
 def mma_row(v):
-    shape, dt, at, bt, ct = v.split("_")
+    parts = v.split("_")
+    if len(parts) == 6:
+        shape, dt, at, bt, ct, st = parts
+        return "| `mma.sync.aligned.kind::mxf4nvf4.block_scale.%s.row.col.%s.%s.%s.%s.%s` |" % (shape, dt, at, bt, ct, st)
+    shape, dt, at, bt, ct = parts
     return "| `mma.sync.aligned.%s.row.col.%s.%s.%s.%s` |" % (shape, dt, at, bt, ct)
 
 

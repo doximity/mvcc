@@ -32,6 +32,7 @@ struct KernelABI {
   std::vector<std::string> assume;   // conditions over the arguments the body assumes ("(=> premise conclusion)"); a failing one runs the twin
   bool zeroPage = false;         // takes the runtime's 4 KiB zero page at [[buffer(1)]] (guarded loads made speculatable)
   bool lockPage = false;         // takes the runtime's 64 KiB lock table at [[buffer(4)]] (64-bit atomics)
+  bool tmem = false;             // uses Blackwell tcgen05 Tensor Memory (256 KiB per CTA in a 512 KiB spill slot)
   bool globals = false;          // takes the module's globals buffer at [[buffer(2)]] (constant view) and [[buffer(3)]] (device view)
   /// Byte offsets in the packed param block of cudaGraphExec_t handles to replay on the launching stream
   /// (in call order) before the kernel dispatch — lowered from __mvcc_device_graph_launch in the body.

@@ -102,7 +102,7 @@ fn print_version() {
 fn print_help() {
     println!("usage: mvcc [nvcc options] <inputs>...\n\n\
 Accepts nvcc's options. mvcc-specific environment variables:\n  \
-MVCC_ARCH=sm_XX        virtual CUDA arch for __CUDA_ARCH__ (default: the highest -arch/-gencode asked for, up to sm_90; {DEFAULT_ARCH} when none)\n  \
+MVCC_ARCH=sm_XX        virtual CUDA arch for __CUDA_ARCH__ (default: the highest -arch/-gencode asked for, up to sm_120; {DEFAULT_ARCH} when none)\n  \
 MVCC_CLANG=<path>      clang++ with NVPTX support from the LLVM major in version.json (default: Homebrew llvm@<major>, then llvm)\n  \
 MVCC_ROOT=<dir>        mvcc install/toolkit root\n  \
 MVCC_VERIFY=0          skip the Metal compile check of generated MSL\n  \
@@ -228,7 +228,7 @@ fn compile_one(o: &Opts, l: &Layout, input: &Path, output: &Path) -> Result<(), 
         // 1. device IR
         let dev_flags = |c: &mut Command| {
             c.args(cuda_common_flags(o, l));
-            c.arg("--cuda-device-only").arg(format!("--cuda-gpu-arch={}", arch(o))).arg("--cuda-feature=+ptx86");
+            c.arg("--cuda-device-only").arg(format!("--cuda-gpu-arch={}", arch(o))).arg("--cuda-feature=+ptx88");
             c.arg(format!("-O{}", device_opt(o)));
             // -fmad=false: clang leaves mul and add without `contract`, so FmaFusionPass (cpp/mvcc-llvm/fma_fusion.cpp) fuses nothing
             if o.no_fmad { c.arg("-ffp-contract=off"); }
@@ -467,27 +467,33 @@ fn archive(o: &Opts, objects: &[PathBuf]) -> Result<(), String> {
 
 fn clang(l: &Layout, _o: &Opts) -> Command { Command::new(&l.clang) }
 
-/// The newest virtual arch whose clang header blocks mvcc lowers. sm_90 adds the cluster / TMA / `atom.add.v2.f32`
-/// declarations of `__clang_cuda_intrinsics.h` (declared, emitted only when a kernel uses them); sm_100+ would pull in
-/// blocks that have not been looked at.
-const MAX_ARCH: u32 = 90;
+/// The newest virtual arch whose clang header blocks mvcc lowers (sm_90 adds cluster/TMA/PDL; sm_100a..sm_120a
+/// enable Blackwell tcgen05 and block-scaled NVFP4 MMA paths).
+const MAX_ARCH: u32 = 120;
 
 /// The virtual arch of the device pass: `MVCC_ARCH` when set, else the highest `sm_NN` / `compute_NN` the command line
 /// asks for (`-arch`, `-gencode arch=compute_90,code=[compute_90,sm_90]`, `-code`; CMake's `CMAKE_CUDA_ARCHITECTURES=90`
-/// spells the second), clamped to [`MAX_ARCH`], else [`DEFAULT_ARCH`]. The user's -arch is about NVIDIA hardware, and
-/// the only thing it decides here is `__CUDA_ARCH__` (which source paths compile) and the header blocks clang declares.
+/// spells the second), clamped to [`MAX_ARCH`], else [`DEFAULT_ARCH`]. Preserves the architecture-specific `a` suffix
+/// (`sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) when requested so `__CUDA_ARCH_FEAT_SM*_ALL` macros work as on nvcc.
 fn arch(o: &Opts) -> String {
     if let Ok(a) = std::env::var("MVCC_ARCH") { return a; }
-    let mut best: Option<u32> = None;
+    let mut best: Option<(u32, bool)> = None;
     for a in &o.archs {
         for tok in a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
             let n = tok.strip_prefix("sm_").or_else(|| tok.strip_prefix("compute_")).or_else(|| tok.strip_prefix("lto_"));
             let Some(n) = n else { continue };
             let digits: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(v) = digits.parse::<u32>() { if best.is_none_or(|b| v > b) { best = Some(v); } }
+            let has_a = n[digits.len()..].starts_with('a');
+            if let Ok(v) = digits.parse::<u32>() {
+                if best.is_none_or(|(b, ba)| v > b || (v == b && has_a && !ba)) { best = Some((v, has_a)); }
+            }
         }
     }
-    match best { Some(v) => format!("sm_{}", v.min(MAX_ARCH)), None => DEFAULT_ARCH.to_string() }
+    match best {
+        Some((v, has_a)) if v <= MAX_ARCH => format!("sm_{}{}", v, if has_a { "a" } else { "" }),
+        Some(_) => format!("sm_{}", MAX_ARCH),
+        None => DEFAULT_ARCH.to_string(),
+    }
 }
 
 /// `__CUDA_ARCH__` as the device pass will see it (`sm_90` -> 900), for the host pass's fallback definition.

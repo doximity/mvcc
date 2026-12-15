@@ -51,7 +51,7 @@ bool parseOperand(Lexer& L, PtxOperand& op, std::string& err) {
     L.i++;
     PtxOperand base;
     if (!parseOperand(L, base, err)) return false;
-    op.kind = PtxOperand::Mem; op.reg = base.reg; op.imm = 0;
+    op.kind = PtxOperand::Mem; op.reg = base.reg; op.name = base.name; op.imm = 0;
     if (L.accept('+') || L.peek() == '-') {
       size_t b = L.i; if (L.s[L.i] == '-') L.i++;
       while (L.i < L.s.size() && isalnum((unsigned char)L.s[L.i])) L.i++;
@@ -67,7 +67,7 @@ bool parseOperand(Lexer& L, PtxOperand& op, std::string& err) {
     while (true) {
       PtxOperand e;
       if (!parseOperand(L, e, err)) return false;
-      if (e.kind != PtxOperand::Reg && e.kind != PtxOperand::Named) { err = "vector operand must contain registers"; return false; }
+      if (e.kind != PtxOperand::Reg && e.kind != PtxOperand::Named && e.kind != PtxOperand::Imm) { err = "vector operand must contain registers or immediates"; return false; }
       if (e.kind == PtxOperand::Reg) op.regs.push_back(e.reg);
       else allReg = false;
       op.elems.push_back(std::move(e));
