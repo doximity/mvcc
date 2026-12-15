@@ -404,7 +404,16 @@ struct cudaMemsetParams { void* dst; size_t pitch; unsigned int value; unsigned 
 struct cudaHostNodeParams { cudaHostFn_t fn; void* userData; };
 
 enum cudaLaunchAttributeID { cudaLaunchAttributeIgnore = 0, cudaLaunchAttributeAccessPolicyWindow = 1, cudaLaunchAttributeCooperative = 2, cudaLaunchAttributeSynchronizationPolicy = 3, cudaLaunchAttributeClusterDimension = 4, cudaLaunchAttributeClusterSchedulingPolicyPreference = 5, cudaLaunchAttributeProgrammaticStreamSerialization = 6, cudaLaunchAttributeProgrammaticEvent = 7, cudaLaunchAttributePriority = 8, cudaLaunchAttributeMemSyncDomainMap = 9, cudaLaunchAttributeMemSyncDomain = 10 };
-typedef union cudaLaunchAttributeValue { char pad[64]; int cooperative; int priority; struct { unsigned int x, y, z; } clusterDim; } cudaLaunchAttributeValue;
+typedef union cudaLaunchAttributeValue {
+  char pad[64];
+  int cooperative;
+  int priority;
+  struct { unsigned int x, y, z; } clusterDim;
+  int clusterSchedulingPolicyPreference;
+  int syncPolicy;
+  int programmaticStreamSerializationAllowed;
+  struct { cudaEvent_t event; int flags; int triggerAtBlockStart; } programmaticEvent;
+} cudaLaunchAttributeValue;
 typedef struct cudaLaunchAttribute_st { enum cudaLaunchAttributeID id; char pad[4]; cudaLaunchAttributeValue val; } cudaLaunchAttribute;
 typedef struct cudaLaunchConfig_st { struct dim3 gridDim; struct dim3 blockDim; size_t dynamicSmemBytes; cudaStream_t stream; cudaLaunchAttribute* attrs; unsigned int numAttrs; } cudaLaunchConfig_t;
 

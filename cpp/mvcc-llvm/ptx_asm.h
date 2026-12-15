@@ -12,7 +12,8 @@ struct PtxOperand {
   enum Kind { Reg, Imm, Mem, Vec, Named } kind = Reg;
   int reg = -1;                 // %N for Reg / Mem base
   long long imm = 0;            // immediate or Mem offset
-  std::vector<int> regs;        // Vec: {%0, %1, ...}
+  std::vector<int> regs;        // Vec of %N registers (empty when any element is Named)
+  std::vector<PtxOperand> elems;// Vec elements (Reg or Named)
   bool negated = false;         // !%p
   std::string name;             // Named: `.reg` temp or a PTX special register (`%globaltimer`)
 };

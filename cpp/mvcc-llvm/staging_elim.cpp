@@ -2910,7 +2910,7 @@ bool StagingElim::emitFromStir() {
           else if (!parsePtxAsm(std::string(cast<InlineAsm>(CI->getCalledOperand())->getAsmString()), ins, err) || ins.empty()) { cls = 2; what = "an asm the check cannot parse"; }
           else for (const PtxInstr& in : ins) {
             const std::string& m = in.mnemonic;
-            if (m == "bar" || m == "barrier" || m == "mov" || m == "shfl" || m == "vote" || m == "match" || m == "prmt" || m == "cvt" || m == "setp" || m == "selp") continue;
+            if (m == "bar" || m == "barrier" || m == "mov" || m == "shfl" || m == "vote" || m == "match" || m == "prmt" || m == "cvt" || m == "cvta" || m == "griddepcontrol" || m == "setp" || m == "selp") continue;
             if (m == "ld") { if (in.hasMod("global")) { for (Value* a : CI->args()) if ((a->getType()->isPointerTy() || a->getType()->isIntegerTy(64)) && !objsInto(a, readObjs)) unknownReads = true; } continue; }
             if (m == "cp") { if (in.hasMod("commit_group") || in.hasMod("wait_group") || in.hasMod("wait_all")) continue; cls = 1; shared = true; for (Value* a : CI->args()) if ((a->getType()->isPointerTy() || a->getType()->isIntegerTy(64)) && !objsInto(a, readObjs)) unknownReads = true; continue; }   // a 32-bit operand is the shared destination
             if (m == "st") { cls = 1; if (in.hasMod("shared") || !in.hasMod("global")) shared = true; else { bool any = false; for (Value* a : CI->args()) if (a->getType()->isPointerTy() || a->getType()->isIntegerTy(64)) any |= objsInto(a, storedObjs); if (!any) unknownReads = true; } continue; }

@@ -833,9 +833,9 @@ impl Runtime {
         }
         let smem = effective_smem(&kp, smem);
         let total_smem = kp.abi.static_smem + smem;
-        // Beyond threadgroup memory: the spill build keeps the block's shared memory in a slot of a device-memory
-        // pool (prelude, "spill build"; README.md). Same source, same semantics; slower staging.
-        if total_smem > self.info.max_tg_mem {
+        // Beyond threadgroup memory (or Blackwell tcgen05 Tensor Memory): the spill build keeps the block's shared
+        // memory (and 256 KiB TMEM when `tmem` is set) in a slot of a device-memory pool (prelude, "spill build").
+        if total_smem > self.info.max_tg_mem || kp.abi.tmem {
             if total_smem > MAX_SPILL_SMEM {
                 eprintln!("[MVCC] launch of {} needs {} bytes of shared memory ({} static + {} dynamic); the limit is {}", k.name, total_smem, kp.abi.static_smem, smem, MAX_SPILL_SMEM);
                 return INVALID_VALUE;
@@ -843,7 +843,7 @@ impl Runtime {
             let body = kp.abi.name.clone();
             let dev = &self.dev;
             kp = match self.modules[k.module].pipeline_in(dev, &body, true) { Ok(p) => p, Err(e) => { eprintln!("[MVCC] spill pipeline creation failed for {}: {}", body, e); return INVALID_KERNEL_IMAGE; } };
-            if self.verbose && self.spill_reported.insert(k.name.clone()) { eprintln!("[MVCC] {}: {} bytes of shared memory ({} static + {} dynamic) exceed threadgroup memory ({}); running from the spill build", k.name, total_smem, kp.abi.static_smem, smem, self.info.max_tg_mem); }
+            if self.verbose && self.spill_reported.insert(k.name.clone()) { eprintln!("[MVCC] {}: {} bytes of shared memory ({} static + {} dynamic{}) running from the spill build", k.name, total_smem, kp.abi.static_smem, smem, if kp.abi.tmem { " + 256 KiB TMEM" } else { "" }); }
         }
         if threads > kp.max_threads as u64 {
             eprintln!("[MVCC] launch of {} with {} threads/block exceeds the pipeline limit of {} (register pressure); reduce the block size for Apple GPUs", k.name, threads, kp.max_threads);
@@ -923,7 +923,8 @@ impl Runtime {
         }
         let zero = if kp.abi.zero_page { self.zero_page.take() } else { None };
         let locks = if kp.abi.lock_page { self.lock_page.take() } else { None };
-        let pool = if kp.spill { Some(self.spill_pool(tg_mem)) } else { None };
+        let pool_bytes = if kp.abi.tmem { 524288 } else { tg_mem };
+        let pool = if kp.spill { Some(self.spill_pool(pool_bytes)) } else { None };
         let enc = self.encoder(sid);
         enc.set_pipeline(&kp.pipeline);
         enc.set_bytes(params, 0);
@@ -943,13 +944,23 @@ impl Runtime {
     /// data offset), one counter per slot at byte 4096, then the slots. 16 slots per GPU core: more than the
     /// resident blocks of any kernel that needs > 32 KB; a block that finds every slot taken waits for one.
     fn spill_pool(&mut self, smem: u32) -> Arc<Buffer> {
-        let stride = (smem + 32767) / 32768 * 32768;
-        if let Some((_, b)) = self.spill_pools.iter().find(|(s, _)| *s >= stride) { return b.clone(); }
-        let slots: u32 = (self.info.core_count * 16).max(128);
-        let data_off = (4096 + slots * 4 + 4095) / 4096 * 4096;
-        let bytes = data_off as u64 + slots as u64 * stride as u64;
+        // Kernels using tcgen05 TMEM request 512 KiB slots aligned to 256 KiB so the low 18 bits of any user
+        // shared-memory pointer equal its CTA-relative byte offset (lossless in 14-bit tcgen05 descriptors).
+        let align: u32 = if smem >= 262144 { 262144 } else { 32768 };
+        let stride = (smem + align - 1) / align * align;
+        if let Some((_, b)) = self.spill_pools.iter().find(|(s, _)| *s >= stride && (align < 262144 || *s >= 262144)) { return b.clone(); }
+        let slots: u32 = if align >= 262144 { (self.info.core_count * 4).max(32) } else { (self.info.core_count * 16).max(128) };
+        let min_off = (4096 + slots * 4 + 4095) / 4096 * 4096;
+        let pad = if align >= 262144 { align } else { 0 };
+        let bytes = min_off as u64 + pad as u64 + slots as u64 * stride as u64;
         let b = self.dev.new_buffer(bytes).expect("shared-memory spill pool allocation");
         let base = b.gpu_address();
+        let data_off = if align >= 262144 {
+            let a = align as u64;
+            (((base + min_off as u64 + a - 1) & !(a - 1)) - base) as u32
+        } else {
+            min_off
+        };
         let mut straddling = 0u32;
         unsafe {
             std::ptr::write_bytes(b.contents(), 0, data_off as usize);

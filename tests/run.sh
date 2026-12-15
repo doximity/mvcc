@@ -62,6 +62,12 @@ for t in vector_add stream_order intrinsics warp_tile ranks device_graph_tail co
     if [ "$HOST" = 1 ]; then ok "$t: compile"; else run "$t" "$OUT/$t"; fi
   else bad "$t: compile (see $OUT/$t.build.log)"; fi
 done
+if nvcc -O2 -std=c++17 -arch=sm_100a -o "$OUT/tcgen05_sm100" "$ROOT/tests/kernels/tcgen05.cu" >"$OUT/tcgen05_sm100.build.log" 2>&1; then
+  if [ "$HOST" = 1 ]; then ok "tcgen05_sm100: compile"; else run tcgen05_sm100 "$OUT/tcgen05_sm100"; fi
+else bad "tcgen05_sm100: compile (see $OUT/tcgen05_sm100.build.log)"; fi
+if nvcc -O2 -std=c++17 -arch=sm_120a -DTEST_SM120 -o "$OUT/tcgen05_sm120" "$ROOT/tests/kernels/tcgen05.cu" >"$OUT/tcgen05_sm120.build.log" 2>&1; then
+  if [ "$HOST" = 1 ]; then ok "tcgen05_sm120: compile"; else run tcgen05_sm120 "$OUT/tcgen05_sm120"; fi
+else bad "tcgen05_sm120: compile (see $OUT/tcgen05_sm120.build.log)"; fi
 step "install prefix (Homebrew layout)"
 PREFIX="$OUT/prefix"
 rm -rf "$PREFIX"

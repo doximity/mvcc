@@ -1174,6 +1174,7 @@ private:
   std::set<std::string> usedHelpers;
   bool usesZeroPage = false;     // current kernel references __mvcc_zero (set while emitting the body)
   bool usesLocks = false;        // current kernel uses 64-bit atomics (lock table at [[buffer(4)]])
+  bool usesTmem = false;         // current kernel uses Blackwell tcgen05 Tensor Memory (256 KiB per CTA)
   bool usesGlobals = false;      // current kernel references the module globals buffer
   std::map<const GlobalVariable*, unsigned> globalOffsets;  // buffered globals -> byte offset in the globals buffer
   const KernelABI* curAbi = nullptr;  // parameter layout while emitting a kernel body
@@ -1196,6 +1197,7 @@ private:
   unsigned smemStatic = 0; bool smemDynamic = false;
   unsigned tpScratchOff = 0, tpScratchPerSg = 0, tpScratchSgs = 0;  // tensor-recovery conversion scratch (per simdgroup)
   std::string body; unsigned indent = 1;
+  unsigned ptxTempId = 0;
   std::set<const BasicBlock*> emitted;
   std::map<std::string, std::string> lateDecl;  // same-block temp name -> MSL type (declared at first assign)
   std::set<std::string> declared;
@@ -1257,7 +1259,7 @@ private:
     if (s.size() > b + 2 && s[b] == 'v') {
       size_t i = b + 1;
       while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
-      if (i > b + 1) {
+      if (i > b + 1 && (i == s.size() || (!isalnum((unsigned char)s[i]) && s[i] != '_'))) {
         std::string nm = s.substr(b, i - b);
         auto it = lateDecl.find(nm);
         if (it != lateDecl.end() && declared.insert(nm).second) {
@@ -1804,7 +1806,7 @@ void Emitter::layoutSharedMemory(Function& Fn) {
 }
 
 void Emitter::emitKernel(Function& Fn) {
-  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false;
+  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false; usesTmem = false;
   uniqueRet = nullptr;
   for (BasicBlock& BB : Fn) if (isa<ReturnInst>(BB.getTerminator())) { uniqueRet = &BB; break; }
   curGraphLaunchExecOffsets.clear();
@@ -1931,6 +1933,7 @@ void Emitter::emitKernel(Function& Fn) {
   k += "kernel void " + abi.name + "(constant __P_" + abi.name + "& __p [[buffer(0)]],\n";
   if (usesZeroPage) { k += "    device uchar* __mvcc_zero [[buffer(1)]],\n"; abi.zeroPage = true; }
   if (usesLocks) { k += "    device atomic_uint* __mvcc_locks [[buffer(4)]],\n"; abi.lockPage = true; }
+  if (usesTmem) abi.tmem = true;
   if (usesGlobals) { k += "    constant uchar* __mvcc_cglobals [[buffer(2)]], device uchar* __mvcc_dglobals [[buffer(3)]],\n"; abi.globals = true; }
   // Shared memory: threadgroup memory, or in the spill build (-D__MVCC_SPILL, prelude) a slot of the runtime's
   // device-memory pool at [[buffer(5)]] taken at entry and released on every return path (__MVCC_RETURN).
@@ -1946,6 +1949,18 @@ void Emitter::emitKernel(Function& Fn) {
   k += "  device uchar* __smem = __mvcc_spill + ((device __mvcc_spill_hdr*)__mvcc_spill)->data_off + (ulong)__mvcc_slot * (ulong)((device __mvcc_spill_hdr*)__mvcc_spill)->stride;\n";
   k += "  const ulong __mvcc_smem_hi = (ulong)__smem & ~0xfffffffful;\n";  // the slot never straddles a 4 GiB boundary (runtime.rs spill_pool)
   k += "#endif\n";
+  if (usesTmem) {
+    // 512 KiB spill slot: [0..262128) user smem, [262128..262144) TMEM allocator, [262144..524288) 128x512 TMEM.
+    k += "#ifdef __MVCC_SPILL\n";
+    k += "  device uint* __tmem = (device uint*)(__smem + 262144u);\n";
+    k += "  device uint* __tmem_alloc = (device uint*)(__smem + 262128u);\n";
+    k += "#else\n";
+    k += "  threadgroup uint* __tmem = (threadgroup uint*)__smem;\n";
+    k += "  threadgroup uint* __tmem_alloc = (threadgroup uint*)__smem;\n";
+    k += "#endif\n";
+    k += "  if ((__tid.x | __tid.y | __tid.z) == 0u) *__tmem_alloc = 0u;\n";
+    k += "  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n";
+  }
   k += prologue + decls + body + "}\n\n";
   kernelsOut += k;
   abi.deviceGraphLaunchExecOffsets = std::move(curGraphLaunchExecOffsets);
@@ -3510,6 +3525,12 @@ void Emitter::emitInlineAsm(CallInst& CI) {
       if (auto* P = dyn_cast<PtrToIntInst>(cur)) { cur = P->getOperand(0); continue; }
       if (auto* AC = dyn_cast<AddrSpaceCastInst>(cur)) { cur = AC->getOperand(0); continue; }
       if (auto* CE = dyn_cast<ConstantExpr>(cur)) { if (CE->getOpcode() == Instruction::PtrToInt || CE->getOpcode() == Instruction::AddrSpaceCast) { cur = CE->getOperand(0); continue; } }
+      if (auto* Call = dyn_cast<CallInst>(cur)) {
+        if (Call->isInlineAsm() && Call->arg_size() == 1 && cast<InlineAsm>(Call->getCalledOperand())->getAsmString().find("cvta.to.shared") != std::string::npos) {
+          cur = Call->getArgOperand(0);
+          continue;
+        }
+      }
       break;
     }
     if (cur && cur->getType()->isPointerTy()) {
@@ -3534,15 +3555,22 @@ void Emitter::emitInlineAsm(CallInst& CI) {
   auto reg = [&](const PtxOperand& o) { if (o.kind != PtxOperand::Reg) fail("expected register operand in: " + text); return (unsigned)o.reg; };
   // Temps from `{ .reg .b16 t; ... }`: one MSL uint per name, written and read like a $N operand.
   std::map<std::string, std::string> namedLV;
+  std::string pfx = "__ptx" + std::to_string(ptxTempId++);
+  auto collectNamed = [&](const PtxOperand& o) {
+    if (o.kind == PtxOperand::Named && !namedLV.count(o.name)
+        && o.name != "globaltimer" && o.name != "clock" && o.name != "clock64"
+        && o.name != "laneid" && o.name != "warpid") {
+      std::string v = pfx + "_" + o.name;
+      namedLV[o.name] = v;
+      line("uint " + v + " = 0u;");
+    }
+  };
   for (const auto& in0 : instrs)
-    for (const auto& o : in0.ops)
-      if (o.kind == PtxOperand::Named && !namedLV.count(o.name)
-          && o.name != "globaltimer" && o.name != "clock" && o.name != "clock64"
-          && o.name != "laneid" && o.name != "warpid") {
-        std::string v = (nm.empty() ? "__ptx" : nm) + "_" + o.name;
-        namedLV[o.name] = v;
-        line("uint " + v + " = 0u;");
-      }
+    for (const auto& o : in0.ops) {
+      if (o.kind == PtxOperand::Vec) { for (const auto& e : o.elems) collectNamed(e); }
+      else if (o.kind == PtxOperand::Mem && o.reg < 0 && !o.name.empty()) { PtxOperand tmp; tmp.kind = PtxOperand::Named; tmp.name = o.name; collectNamed(tmp); }
+      else collectNamed(o);
+    }
   auto opR = [&](const PtxOperand& o) -> std::string {
     if (o.kind == PtxOperand::Named) return namedLV.at(o.name);
     if (o.kind == PtxOperand::Reg) return inExpr((unsigned)o.reg);
@@ -3554,10 +3582,21 @@ void Emitter::emitInlineAsm(CallInst& CI) {
     if (o.kind == PtxOperand::Reg) return outLV((unsigned)o.reg);
     fail("bad lvalue operand in: " + text);
   };
+  auto memAddrExpr = [&](const PtxOperand& o) -> std::string {
+    std::string base = o.reg >= 0 ? inExpr((unsigned)o.reg) : namedLV.at(o.name);
+    return o.imm ? ("(" + base + " + " + std::to_string(o.imm) + "u)") : base;
+  };
+  auto memSharedPtr = [&](const PtxOperand& o) -> std::string {
+    std::string ptr = o.reg >= 0 ? sharedPtr((unsigned)o.reg) : ("((__MVCC_SMEM uchar*)__MVCC_SMEM_ADDR(" + namedLV.at(o.name) + "))");
+    return o.imm ? ("(" + ptr + " + " + std::to_string(o.imm) + ")") : ptr;
+  };
 
   for (auto& in : instrs) {
     std::string guard;
-    if (!in.predName.empty()) fail("inline PTX predicate register `" + in.predName + "` declared inside the asm block: only the ignore-src cp.async form (`setp; cp.async ..., p`) is understood, as a single copy (see lowerPredicatedCopies); write other predicates as C++ `if` around the asm: " + text);
+    if (!in.predName.empty()) {
+      if (!namedLV.count(in.predName)) fail("inline PTX predicate register `" + in.predName + "` declared inside the asm block: only the ignore-src cp.async form (`setp; cp.async ..., p`) is understood, as a single copy (see lowerPredicatedCopies); write other predicates as C++ `if` around the asm: " + text);
+      guard = std::string("if (") + (in.predNeg ? "!" : "") + namedLV.at(in.predName) + ") ";
+    }
     if (in.pred >= 0) guard = std::string("if (") + (in.predNeg ? "!" : "") + inExpr(in.pred) + ") ";
     const std::string& m = in.mnemonic;
 
@@ -3710,6 +3749,62 @@ void Emitter::emitInlineAsm(CallInst& CI) {
     if (m == "rsqrt" && in.hasMod("approx")) { line(guard + outLV(reg(in.ops[0])) + " = rsqrt(" + inExpr(reg(in.ops[1])) + ");"); continue; }
     if (m == "mov") {
       if (in.ops.size() != 2) fail("bad mov: " + text);
+      if (in.ops[0].kind == PtxOperand::Vec || in.ops[1].kind == PtxOperand::Vec) {
+        unsigned totalBits = in.hasMod("b64") || in.hasMod("u64") || in.hasMod("s64") || in.hasMod("f64") ? 64
+                           : in.hasMod("b16") || in.hasMod("u16") || in.hasMod("s16") || in.hasMod("f16") ? 16 : 32;
+        if (in.ops[0].kind == PtxOperand::Vec && in.ops[1].kind != PtxOperand::Vec) {
+          const auto& els = in.ops[0].elems;
+          unsigned n = (unsigned)els.size();
+          if (n == 0 || totalBits % n != 0) fail("bad mov: " + text);
+          unsigned eb = totalBits / n;
+          std::string st = totalBits == 64 ? "ulong" : "uint";
+          std::string mask = eb == 32 ? "0xffffffffu" : eb == 16 ? "0xffffu" : "0xffu";
+          std::string src = opR(in.ops[1]);
+          if (in.ops[1].kind == PtxOperand::Reg && inArg((unsigned)in.ops[1].reg)->getType()->isFloatTy())
+            src = "as_type<uint>(" + src + ")";
+          std::string mv = pfx + "_mv" + std::to_string(ptxTempId++);
+          line(st + " " + mv + " = (" + st + ")(" + src + ");");
+          for (unsigned i = 0; i < n; i++) {
+            std::string shift = i == 0 ? mv : "(" + mv + " >> " + std::to_string(i * eb) + "u)";
+            std::string rhs = eb == 32 ? "(uint)(" + shift + ")" : "((uint)(" + shift + ") & " + mask + ")";
+            if (els[i].kind == PtxOperand::Reg) {
+              Type* RT = CI.getType();
+              if (RT->isStructTy()) RT = RT->getStructElementType((unsigned)els[i].reg);
+              if (RT->isFloatTy()) rhs = "as_type<float>((uint)(" + rhs + "))";
+              else rhs = "(" + ty(RT) + ")(" + rhs + ")";
+            }
+            line(guard + opW(els[i]) + " = " + rhs + ";");
+          }
+          continue;
+        }
+        if (in.ops[0].kind != PtxOperand::Vec && in.ops[1].kind == PtxOperand::Vec) {
+          const auto& els = in.ops[1].elems;
+          unsigned n = (unsigned)els.size();
+          if (n == 0 || totalBits % n != 0) fail("bad mov: " + text);
+          unsigned eb = totalBits / n;
+          std::string st = totalBits == 64 ? "ulong" : "uint";
+          std::string mask = eb == 32 ? "0xffffffffu" : eb == 16 ? "0xffffu" : "0xffu";
+          std::string expr;
+          for (unsigned i = 0; i < n; i++) {
+            std::string e = opR(els[i]);
+            if (els[i].kind == PtxOperand::Reg && inArg((unsigned)els[i].reg)->getType()->isFloatTy())
+              e = "as_type<uint>(" + e + ")";
+            std::string part = "((" + st + ")((uint)(" + e + ") & " + mask + "))";
+            if (i > 0) part = "(" + part + " << " + std::to_string(i * eb) + "u)";
+            if (!expr.empty()) expr += " | ";
+            expr += part;
+          }
+          if (in.ops[0].kind == PtxOperand::Reg) {
+            Type* RT = CI.getType();
+            if (RT->isStructTy()) RT = RT->getStructElementType((unsigned)in.ops[0].reg);
+            if (RT->isFloatTy()) expr = "as_type<float>((uint)(" + expr + "))";
+            else expr = "(" + ty(RT) + ")(" + expr + ")";
+          }
+          line(guard + opW(in.ops[0]) + " = " + expr + ";");
+          continue;
+        }
+        fail("bad mov: " + text);
+      }
       std::string src;
       if (in.ops[1].kind == PtxOperand::Reg) src = inExpr(in.ops[1].reg);
       else if (in.ops[1].kind == PtxOperand::Imm) src = std::to_string(in.ops[1].imm) + "u";
@@ -3719,7 +3814,20 @@ void Emitter::emitInlineAsm(CallInst& CI) {
         else if (namedLV.count(in.ops[1].name)) src = namedLV.at(in.ops[1].name);
         else src = "0u";  // %globaltimer / %clock / %clock64: Metal has no CUDA special timer
       } else fail("bad mov source: " + text);
-      line(guard + outLV(reg(in.ops[0])) + " = " + src + ";");
+      line(guard + opW(in.ops[0]) + " = " + src + ";");
+      continue;
+    }
+    if (m == "cvta") {
+      if (in.ops.size() != 2) fail("bad cvta: " + text);
+      Value* sv = in.ops[1].kind == PtxOperand::Reg ? inArg((unsigned)in.ops[1].reg) : nullptr;
+      std::string src = opR(in.ops[1]);
+      if (sv && sv->getType()->isPointerTy() && ptrAS(sv) == AS_MIXED) {
+        usedHelpers.insert("tagged");
+        src = "__mvcc_untag(" + src + ")";
+      }
+      if (!in.hasMod("to") && in.hasMod("shared")) src = "__MVCC_SMEM_ADDR(" + src + ")";
+      std::string dst = in.hasMod("u32") ? "(uint)(ulong)(" + src + ")" : "(ulong)(" + src + ")";
+      line(guard + opW(in.ops[0]) + " = " + dst + ";");
       continue;
     }
     if (m == "cvt") {
@@ -3734,11 +3842,36 @@ void Emitter::emitInlineAsm(CallInst& CI) {
         line(guard + opW(in.ops[0]) + " = (uint)(ushort)(" + opR(in.ops[1]) + ");");
         continue;
       }
-      // Two packed e4m3 bytes -> packed f16x2 (cvt.rn.f16x2.e4m3x2).
+      // Two packed e4m3 / e5m2 bytes -> packed f16x2 (cvt.rn.f16x2.e4m3x2 / cvt.rn.f16x2.e5m2x2).
       if (in.hasMod("f16x2") && in.hasMod("e4m3x2") && in.ops.size() == 2) {
         usedHelpers.insert("mma");
-        std::string a = opR(in.ops[1]);
+        std::string a = "(uint)(" + opR(in.ops[1]) + ")";
         line(guard + opW(in.ops[0]) + " = mvcc_detail::pack_half2(mvcc_detail::e4m3_to_half(" + a + "), mvcc_detail::e4m3_to_half((" + a + ") >> 8));");
+        continue;
+      }
+      if (in.hasMod("f16x2") && in.hasMod("e5m2x2") && in.ops.size() == 2) {
+        usedHelpers.insert("mma");
+        std::string a = "(uint)(" + opR(in.ops[1]) + ")";
+        line(guard + opW(in.ops[0]) + " = mvcc_detail::pack_half2(mvcc_detail::e5m2_to_half(" + a + "), mvcc_detail::e5m2_to_half((" + a + ") >> 8));");
+        continue;
+      }
+      // Two packed e2m1 nibbles -> packed f16x2 (cvt.rn.f16x2.e2m1x2).
+      if (in.hasMod("f16x2") && in.hasMod("e2m1x2") && in.ops.size() == 2) {
+        usedHelpers.insert("mma");
+        std::string a = "(uint)(" + opR(in.ops[1]) + ")";
+        line(guard + opW(in.ops[0]) + " = mvcc_detail::pack_half2(mvcc_detail::e2m1_to_half(" + a + "), mvcc_detail::e2m1_to_half((" + a + ") >> 4));");
+        continue;
+      }
+      // Two f32 -> two packed e2m1 nibbles (cvt.rn.satfinite.e2m1x2.f32 d, hi, lo).
+      if (in.hasMod("e2m1x2") && in.hasMod("f32") && in.ops.size() == 3) {
+        usedHelpers.insert("mma");
+        std::string expr = "(mvcc_detail::f32_to_e2m1(" + opR(in.ops[2]) + ") | (mvcc_detail::f32_to_e2m1(" + opR(in.ops[1]) + ") << 4))";
+        if (in.ops[0].kind == PtxOperand::Reg) {
+          Type* RT = CI.getType();
+          if (RT->isStructTy()) RT = RT->getStructElementType((unsigned)in.ops[0].reg);
+          expr = "(" + ty(RT) + ")" + expr;
+        }
+        line(guard + opW(in.ops[0]) + " = " + expr + ";");
         continue;
       }
       fail("unsupported cvt: " + text);
@@ -3770,7 +3903,195 @@ void Emitter::emitInlineAsm(CallInst& CI) {
       continue;
     }
     if (m == "nanosleep") { continue; }
+    if (m == "griddepcontrol") {
+      if (!in.hasMod("wait") && !in.hasMod("launch_dependents")) fail("unsupported griddepcontrol form: " + text);
+      line("// " + in.full());
+      continue;
+    }
     if (m == "trap") { line("__MVCC_RETURN"); continue; }
+
+    if (m == "setp") {
+      if (in.ops.size() != 3 || in.mods.size() < 2) fail("bad setp: " + text);
+      const std::string& cmp = in.mods[0];
+      const std::string& tp = in.mods.back();
+      std::string op;
+      if (cmp == "eq") op = "==";
+      else if (cmp == "ne") op = "!=";
+      else if (cmp == "lt" || cmp == "lo") op = "<";
+      else if (cmp == "le" || cmp == "ls") op = "<=";
+      else if (cmp == "gt" || cmp == "hi") op = ">";
+      else if (cmp == "ge" || cmp == "hs") op = ">=";
+      else fail("unsupported setp comparison: " + text);
+      std::string ct = (tp == "f32") ? "float" : (tp == "s64") ? "long" : (tp == "u64" || tp == "b64") ? "ulong"
+                     : (tp == "s32") ? "int" : (tp == "s16") ? "short" : (tp == "u16" || tp == "b16") ? "ushort" : "uint";
+      line(guard + opW(in.ops[0]) + " = (uint)((" + ct + ")(" + opR(in.ops[1]) + ") " + op + " (" + ct + ")(" + opR(in.ops[2]) + "));");
+      continue;
+    }
+
+    if (m == "mbarrier") {
+      usedHelpers.insert("tcgen05");
+      usedHelpers.insert("mma");
+      if (in.hasMod("init")) {
+        if (in.ops.size() < 2 || in.ops[0].kind != PtxOperand::Mem) fail("bad mbarrier.init: " + text);
+        line(guard + "__mvcc_mbar_init(" + memSharedPtr(in.ops[0]) + ", (uint)(" + opR(in.ops[1]) + "));");
+        continue;
+      }
+      if (in.hasMod("arrive")) {
+        int mi = -1;
+        for (size_t i = 0; i < in.ops.size(); i++) if (in.ops[i].kind == PtxOperand::Mem) { mi = (int)i; break; }
+        if (mi < 0) fail("bad mbarrier.arrive: " + text);
+        std::string cnt = (mi + 1 < (int)in.ops.size()) ? ("(uint)(" + opR(in.ops[mi + 1]) + ")") : "1u";
+        std::string call = "__mvcc_mbar_arrive(" + memSharedPtr(in.ops[mi]) + ", " + cnt + ")";
+        if (mi == 1) line(guard + opW(in.ops[0]) + " = " + call + ";");
+        else line(guard + "(void)" + call + ";");
+        continue;
+      }
+      if ((in.hasMod("try_wait") || in.hasMod("test_wait")) && in.hasMod("parity")) {
+        if (in.ops.size() >= 3 && in.ops[1].kind == PtxOperand::Mem) {
+          line(guard + opW(in.ops[0]) + " = (uint)__mvcc_mbar_try_wait_parity(" + memSharedPtr(in.ops[1]) + ", (uint)(" + opR(in.ops[2]) + "));");
+          continue;
+        }
+        if (in.ops.size() >= 2 && in.ops[0].kind == PtxOperand::Mem) {
+          line(guard + "while (!__mvcc_mbar_try_wait_parity(" + memSharedPtr(in.ops[0]) + ", (uint)(" + opR(in.ops[1]) + "))) {}");
+          continue;
+        }
+        fail("bad mbarrier wait: " + text);
+      }
+      fail("unsupported mbarrier form: " + text);
+    }
+
+    if (m == "tcgen05") {
+      if (in.mods.empty()) fail("unsupported tcgen05 form: " + text);
+      usesTmem = true;
+      usedHelpers.insert("tcgen05");
+      usedHelpers.insert("mma");
+      const std::string& sub = in.mods[0];
+      if (sub == "alloc") {
+        if (in.ops.size() != 2 || in.ops[0].kind != PtxOperand::Mem) fail("bad tcgen05.alloc: " + text);
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        line(guard + "if (__lane == 0u) { *(__MVCC_SMEM uint*)(" + memSharedPtr(in.ops[0]) + ") = atomic_fetch_add_explicit((__MVCC_SMEM atomic_uint*)__tmem_alloc, (uint)(" + opR(in.ops[1]) + "), memory_order_relaxed); }");
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        continue;
+      }
+      if (sub == "relinquish_alloc_permit") {
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        continue;
+      }
+      if (sub == "dealloc") {
+        if (in.ops.size() != 2) fail("bad tcgen05.dealloc: " + text);
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        line(guard + "if (__lane == 0u) { atomic_fetch_sub_explicit((__MVCC_SMEM atomic_uint*)__tmem_alloc, (uint)(" + opR(in.ops[1]) + "), memory_order_relaxed); }");
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        continue;
+      }
+      if (sub == "cp") {
+        if (in.ops.size() != 2 || in.ops[0].kind != PtxOperand::Mem) fail("bad tcgen05.cp: " + text);
+        unsigned rows = 0, colsU32 = 0, mcast = 0;
+        if (in.hasMod("32x128b")) { rows = 32; colsU32 = 4; mcast = 1; }
+        else if (in.hasMod("64x128b")) { rows = 64; colsU32 = 4; mcast = in.hasMod("warpx2::02_13") ? 3 : 2; }
+        else if (in.hasMod("128x128b")) { rows = 128; colsU32 = 4; mcast = 0; }
+        else if (in.hasMod("128x256b")) { rows = 128; colsU32 = 8; mcast = 0; }
+        else if (in.hasMod("4x256b")) { rows = 4; colsU32 = 8; mcast = 0; }
+        else fail("unsupported tcgen05.cp shape: " + text);
+        line(guard + "__mvcc_tcgen05_cp(__tmem, __smem, (uint)(" + memAddrExpr(in.ops[0]) + "), (ulong)(" + opR(in.ops[1]) + "), "
+             + std::to_string(rows) + "u, " + std::to_string(colsU32) + "u, " + std::to_string(mcast) + "u);");
+        continue;
+      }
+      if (sub == "mma") {
+        if (!(in.hasMod("kind::mxf4nvf4") || in.hasMod("kind::mxf4")) || !in.hasMod("block_scale"))
+          fail("unsupported tcgen05.mma variant: " + text);
+        if (in.ops.size() < 7 || in.ops[0].kind != PtxOperand::Mem || in.ops[4].kind != PtxOperand::Mem || in.ops[5].kind != PtxOperand::Mem)
+          fail("bad tcgen05.mma operands: " + text);
+        bool is2x = in.hasMod("scale_vec::2X") || in.hasMod("block32")
+                 || (!in.hasMod("scale_vec::4X") && !in.hasMod("block16") && in.hasMod("kind::mxf4"));
+        line(guard + "__mvcc_tcgen05_mma_mxf4nvf4(__tmem, __smem, (uint)(" + memAddrExpr(in.ops[0]) + "), (ulong)(" + opR(in.ops[1]) + "), (ulong)(" + opR(in.ops[2])
+             + "), (uint)(" + opR(in.ops[3]) + "), (uint)(" + memAddrExpr(in.ops[4]) + "), (uint)(" + memAddrExpr(in.ops[5]) + "), (bool)(" + opR(in.ops[6])
+             + "), " + std::string(is2x ? "true" : "false") + ");");
+        continue;
+      }
+      if (sub == "commit") {
+        if (in.ops.empty() || in.ops[0].kind != PtxOperand::Mem) fail("bad tcgen05.commit: " + text);
+        line(guard + "(void)__mvcc_mbar_arrive(" + memSharedPtr(in.ops[0]) + ", 1u);");
+        continue;
+      }
+      if (sub.rfind("fence", 0) == 0) {
+        line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);");
+        continue;
+      }
+      if (sub.rfind("wait", 0) == 0) {
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        continue;
+      }
+      if (sub == "ld" || sub == "st") {
+        const bool isLd = (sub == "ld");
+        const bool isSplit = in.hasMod("16x32bx2");
+        const bool pack16 = in.hasMod("pack::16b") || in.hasMod("unpack::16b");
+        const PtxOperand& regOp = isLd ? in.ops[0] : (isSplit ? in.ops[2] : in.ops[1]);
+        const PtxOperand& memOp = isLd ? in.ops[1] : in.ops[0];
+        if (in.ops.size() < (isSplit ? 3u : 2u) || memOp.kind != PtxOperand::Mem) fail("bad tcgen05." + sub + " operands: " + text);
+        std::vector<PtxOperand> rlist = regOp.kind == PtxOperand::Vec ? regOp.elems : std::vector<PtxOperand>{regOp};
+        std::string ta = pfx + "_ta" + std::to_string(ptxTempId++);
+        line("uint " + ta + " = (uint)(" + memAddrExpr(memOp) + ");");
+        std::string splitExpr = isSplit ? ("(uint)(" + opR(isLd ? in.ops[2] : in.ops[1]) + ")") : "0u";
+        auto outIsF = [&](const PtxOperand& o) {
+          if (o.kind != PtxOperand::Reg) return false;
+          Type* T = CI.getType();
+          if (T->isStructTy()) T = T->getStructElementType((unsigned)o.reg);
+          return T->isFloatTy();
+        };
+        auto inIsF = [&](const PtxOperand& o) {
+          if (o.kind != PtxOperand::Reg) return false;
+          unsigned k = (unsigned)o.reg;
+          return k < nOut ? (tiedArgForOutput[k] >= 0 && inArg(k)->getType()->isFloatTy()) : inArg(k)->getType()->isFloatTy();
+        };
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        for (size_t r = 0; r < rlist.size(); r++) {
+          std::string rs = std::to_string(r) + "u";
+          std::string rowE, colE;
+          if (in.hasMod("32x32b")) {
+            rowE = "(((" + ta + " >> 16) + __lane) & 0x7fu)";
+            colE = "((" + ta + " + " + rs + ") & 0x1ffu)";
+          } else if (in.hasMod("16x64b")) {
+            rowE = "(((" + ta + " >> 16) + (__lane >> 2) + ((__lane & 1u) << 3)) & 0x7fu)";
+            colE = "((" + ta + " + ((__lane >> 1) & 1u) + " + std::to_string(2 * r) + "u) & 0x1ffu)";
+          } else if (in.hasMod("16x128b")) {
+            rowE = "(((" + ta + " >> 16) + (__lane >> 2) + " + std::to_string(8 * (r & 1)) + "u) & 0x7fu)";
+            colE = "((" + ta + " + (__lane & 3u) + " + std::to_string(4 * (r >> 1)) + "u) & 0x1ffu)";
+          } else if (in.hasMod("16x256b")) {
+            rowE = "(((" + ta + " >> 16) + (__lane >> 2) + " + std::to_string(8 * ((r >> 1) & 1)) + "u) & 0x7fu)";
+            colE = "((" + ta + " + " + std::to_string(r & 1) + "u + ((__lane & 3u) << 1) + " + std::to_string(8 * (r >> 2)) + "u) & 0x1ffu)";
+          } else if (isSplit) {
+            std::string tb = "(" + ta + " + " + splitExpr + ")";
+            rowE = "((__lane < 16u) ? (((" + ta + " >> 16) + __lane) & 0x7fu) : (((" + tb + " >> 16) + (__lane - 16u)) & 0x7fu))";
+            colE = "((__lane < 16u) ? ((" + ta + " + " + rs + ") & 0x1ffu) : ((" + tb + " + " + rs + ") & 0x1ffu))";
+          } else fail("unsupported tcgen05." + sub + " shape: " + text);
+          if (isLd) {
+            std::string valE;
+            if (pack16) {
+              std::string c0 = "((" + colE + " * 2u) & 0x1ffu)", c1 = "((" + colE + " * 2u + 1u) & 0x1ffu)";
+              valE = "((__tmem[" + rowE + " * 512u + " + c0 + "] & 0xffffu) | ((__tmem[" + rowE + " * 512u + " + c1 + "] & 0xffffu) << 16))";
+            } else {
+              valE = "__tmem[" + rowE + " * 512u + " + colE + "]";
+            }
+            if (outIsF(rlist[r])) valE = "as_type<float>(" + valE + ")";
+            line(guard + opW(rlist[r]) + " = " + valE + ";");
+          } else {
+            std::string v = opR(rlist[r]);
+            if (inIsF(rlist[r])) v = "as_type<uint>(" + v + ")";
+            if (pack16) {
+              std::string c0 = "((" + colE + " * 2u) & 0x1ffu)", c1 = "((" + colE + " * 2u + 1u) & 0x1ffu)";
+              line(guard + "__tmem[" + rowE + " * 512u + " + c0 + "] = (uint)(" + v + ") & 0xffffu;");
+              line(guard + "__tmem[" + rowE + " * 512u + " + c1 + "] = ((uint)(" + v + ") >> 16) & 0xffffu;");
+            } else {
+              line(guard + "__tmem[" + rowE + " * 512u + " + colE + "] = (uint)(" + v + ");");
+            }
+          }
+        }
+        line("simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+        continue;
+      }
+      fail("unsupported tcgen05 form: " + text);
+    }
 
     if (m == "ldmatrix") {
       // ldmatrix.sync.aligned.m8n8.{x1,x2,x4}{.trans}.shared.b16 {d...}, [addr]
@@ -3790,13 +4111,53 @@ void Emitter::emitInlineAsm(CallInst& CI) {
     }
     if (m == "mma") {
       // mma.sync.aligned.mMnNkK.row.col.DT.AT.BT.CT {d}, {a}, {b}, {c}
-      std::string shape, dt, at, bt, ct;
+      // or block-scaled SM120 NVFP4/MXF4:
+      // mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.{ue4m3,ue8m0}
+      //   {d}, {a}, {b}, {c}, scaleA, {bidA, tidA}, scaleB, {bidB, tidB}
+      std::string shape;
       for (auto& md : in.mods) if (md.size() > 3 && md[0] == 'm' && isdigit((unsigned char)md[1])) shape = md;
+      auto vec = [&](const PtxOperand& o) { return o.kind == PtxOperand::Vec ? o.regs : std::vector<int>{o.reg}; };
+      auto inIsF = [&](unsigned k) { return k < nOut ? (tiedArgForOutput[k] >= 0 && inArg(k)->getType()->isFloatTy()) : inArg(k)->getType()->isFloatTy(); };
+      auto outIsF = [&](unsigned k) { Type* T = CI.getType(); if (T->isStructTy()) T = T->getStructElementType(k); return T->isFloatTy(); };
+      auto pack = [&](const std::vector<int>& r, bool out, const char* nm_) {
+        std::string s = "  " + std::string(out ? "" : "const ") + "uint" + (r.size() > 1 ? std::to_string(r.size()) : "") + " " + nm_;
+        if (out) return s + ";\n";
+        s += r.size() > 1 ? " = uint" + std::to_string(r.size()) + "(" : " = (";
+        for (size_t i = 0; i < r.size(); i++) { if (i) s += ", "; s += inIsF(r[i]) ? "as_type<uint>(" + inExpr(r[i]) + ")" : inExpr(r[i]); }
+        return s + ");\n";
+      };
+      if (in.hasMod("block_scale")) {
+        if (in.mods.size() < 5 || in.ops.size() != 8) fail("unsupported mma variant " + in.full());
+        const std::string& dt = in.mods[in.mods.size() - 5];
+        const std::string& at = in.mods[in.mods.size() - 4];
+        const std::string& bt = in.mods[in.mods.size() - 3];
+        const std::string& ct = in.mods[in.mods.size() - 2];
+        const std::string& st = in.mods[in.mods.size() - 1];
+        std::string helper = "__mvcc_mma_" + shape + "_" + dt + "_" + at + "_" + bt + "_" + ct + "_" + st;
+        if (helper != "__mvcc_mma_m16n8k64_f32_e2m1_e2m1_f32_ue4m3" && helper != "__mvcc_mma_m16n8k64_f32_e2m1_e2m1_f32_ue8m0")
+          fail("unsupported mma variant " + in.full());
+        if (in.ops[5].kind != PtxOperand::Vec || in.ops[5].elems.size() != 2 || in.ops[7].kind != PtxOperand::Vec || in.ops[7].elems.size() != 2)
+          fail("unsupported mma variant " + in.full());
+        bool is2x = in.hasMod("scale_vec::2X") || (!in.hasMod("scale_vec::4X") && in.hasMod("kind::mxf4"));
+        usedHelpers.insert("mma");
+        auto D = vec(in.ops[0]), A = vec(in.ops[1]), B = vec(in.ops[2]), C = vec(in.ops[3]);
+        std::string blk = "{\n" + pack(A, false, "__a") + pack(B, false, "__b") + pack(C, false, "__c") + pack(D, true, "__d");
+        blk += "  " + helper + "(__d, __a, __b, __c, (uint)(" + opR(in.ops[4]) + "), (uint)(" + opR(in.ops[5].elems[0]) + "), (uint)(" + opR(in.ops[5].elems[1])
+             + "), (uint)(" + opR(in.ops[6]) + "), (uint)(" + opR(in.ops[7].elems[0]) + "), (uint)(" + opR(in.ops[7].elems[1])
+             + "), " + std::string(is2x ? "true" : "false") + ", __lane);\n";
+        for (size_t i = 0; i < D.size(); i++) {
+          std::string e = "__d[" + std::to_string(i) + "]";
+          blk += "  " + outLV(D[i]) + " = " + (outIsF(D[i]) ? "as_type<float>(" + e + ")" : e) + ";\n";
+        }
+        blk += "}";
+        std::stringstream ss(blk); std::string l;
+        while (std::getline(ss, l)) line(guard + l);
+        continue;
+      }
       // types are the last four modifiers
       if (in.mods.size() < 4) fail("bad mma modifiers: " + text);
-      dt = in.mods[in.mods.size() - 4]; at = in.mods[in.mods.size() - 3]; bt = in.mods[in.mods.size() - 2]; ct = in.mods[in.mods.size() - 1];
+      std::string dt = in.mods[in.mods.size() - 4], at = in.mods[in.mods.size() - 3], bt = in.mods[in.mods.size() - 2], ct = in.mods[in.mods.size() - 1];
       if (in.ops.size() != 4) fail("mma needs 4 operands: " + text);
-      auto vec = [&](const PtxOperand& o) { return o.kind == PtxOperand::Vec ? o.regs : std::vector<int>{o.reg}; };
       auto D = vec(in.ops[0]), A = vec(in.ops[1]), B = vec(in.ops[2]), C = vec(in.ops[3]);
       std::string helper = "__mvcc_mma_" + shape + "_" + dt + "_" + at + "_" + bt + "_" + ct;
       static const std::set<std::string> supported = {
@@ -3807,16 +4168,6 @@ void Emitter::emitInlineAsm(CallInst& CI) {
       };
       if (!supported.count(helper)) fail("unsupported mma variant " + in.full());
       usedHelpers.insert("mma");
-      // Operands travel as raw 32-bit lanes (uintN); float registers are bit-cast in and out.
-      auto inIsF = [&](unsigned k) { return k < nOut ? (tiedArgForOutput[k] >= 0 && inArg(k)->getType()->isFloatTy()) : inArg(k)->getType()->isFloatTy(); };
-      auto outIsF = [&](unsigned k) { Type* T = CI.getType(); if (T->isStructTy()) T = T->getStructElementType(k); return T->isFloatTy(); };
-      auto pack = [&](const std::vector<int>& r, bool out, const char* nm_) {
-        std::string s = "  " + std::string(out ? "" : "const ") + "uint" + (r.size() > 1 ? std::to_string(r.size()) : "") + " " + nm_;
-        if (out) return s + ";\n";
-        s += r.size() > 1 ? " = uint" + std::to_string(r.size()) + "(" : " = (";
-        for (size_t i = 0; i < r.size(); i++) { if (i) s += ", "; s += inIsF(r[i]) ? "as_type<uint>(" + inExpr(r[i]) + ")" : inExpr(r[i]); }
-        return s + ");\n";
-      };
       std::string blk = "{\n" + pack(A, false, "__a") + pack(B, false, "__b") + pack(C, false, "__c") + pack(D, true, "__d");
       blk += "  " + helper + "(__d, __a, __b, __c, __lane);\n";
       for (size_t i = 0; i < D.size(); i++) {

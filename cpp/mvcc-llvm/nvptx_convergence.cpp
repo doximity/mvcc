@@ -61,7 +61,7 @@ static bool asmIsPerThread(StringRef text) {
     line.split(insts, ';', -1, false);
     for (StringRef inst : insts) {
       inst = inst.trim(" \t\r{}");
-      if (inst.empty()) continue;
+      if (inst.empty() || inst.starts_with(".reg")) continue;
       if (inst.starts_with("@")) {                  // predicate
         size_t sp = inst.find_first_of(" \t");
         if (sp == StringRef::npos) continue;

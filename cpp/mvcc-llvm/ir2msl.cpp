@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
       if (!k.assume.empty()) { os << ", \"assume\": ["; for (size_t j = 0; j < k.assume.size(); j++) os << (j ? ", " : "") << "\"" << jsonEscape(k.assume[j]) << "\""; os << "]"; }
       if (k.zeroPage) os << ", \"zero_page\": true";
       if (k.lockPage) os << ", \"lock_page\": true";
+      if (k.tmem) os << ", \"tmem\": true";
       if (k.globals) os << ", \"globals\": true";
       if (!k.deviceGraphLaunchExecOffsets.empty()) {
         os << ", \"device_graph_launch_exec_offsets\": [";
