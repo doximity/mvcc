@@ -1536,4 +1536,26 @@ inline ulong mvcc_f64_to_u64(mvcc_f64 a) { return mvcc_f64d::to_u64(a.b); }
 inline long mvcc_f64_to_i64(mvcc_f64 a) { return mvcc_f64d::to_i64(a.b); }
 inline uint mvcc_f64_to_u32(mvcc_f64 a) { return mvcc_f64d::to_u32(a.b); }
 inline int mvcc_f64_to_i32(mvcc_f64 a) { return mvcc_f64d::to_i32(a.b); }
+#if MVCC_NEED_atomic64
+#define __MVCC_AF64(AS)                                                                                                  \
+  inline mvcc_f64 __mvcc_atomic_f64(device atomic_uint* locks, AS ulong* p, mvcc_f64 v, bool sub) {                      \
+    device atomic_uint* lk = locks + (uint)(((ulong)p >> 3) & 16383u);                                                   \
+    ulong old = 0; bool done = false;                                                                                    \
+    while (!done) {                                                                                                      \
+      uint e = 0;                                                                                                        \
+      if (atomic_compare_exchange_weak_explicit(lk, &e, 1u, memory_order_relaxed, memory_order_relaxed)) {               \
+        atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device); \
+        old = *p;                                                                                                        \
+        ulong nv = mvcc_f64d::add(old, v.b, sub);                                                                        \
+        if (nv != old) *p = nv;                                                                                          \
+        atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device); \
+        atomic_store_explicit(lk, 0u, memory_order_relaxed);                                                             \
+        done = true;                                                                                                     \
+      }                                                                                                                  \
+    }                                                                                                                    \
+    return mvcc_f64{old};                                                                                                \
+  }
+__MVCC_AF64(device) __MVCC_AF64(threadgroup)
+#undef __MVCC_AF64
+#endif
 #endif

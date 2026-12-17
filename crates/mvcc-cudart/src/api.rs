@@ -53,6 +53,32 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
 #[no_mangle] pub extern "C" fn cudaThreadExit() -> CudaError { SUCCESS }
 #[no_mangle] pub extern "C" fn cudaDriverGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
 #[no_mangle] pub extern "C" fn cudaRuntimeGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPointByVersion(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, cuda_version: u32, _flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    if symbol.is_null() || func_ptr.is_null() { return record(INVALID_VALUE); }
+    unsafe { *func_ptr = std::ptr::null_mut() };
+    if cuda_version > 12060 {
+        if !driver_status.is_null() { unsafe { *driver_status = 2 } } // cudaDriverEntryPointVersionNotSufficent
+        return SUCCESS;
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(symbol) }.to_str() else {
+        if !driver_status.is_null() { unsafe { *driver_status = 1 } } // cudaDriverEntryPointSymbolNotFound
+        return SUCCESS;
+    };
+    if let Some(p) = crate::driver_api::lookup_driver_symbol(name) {
+        unsafe { *func_ptr = p };
+        if !driver_status.is_null() { unsafe { *driver_status = 0 } } // cudaDriverEntryPointSuccess
+    } else if !driver_status.is_null() {
+        unsafe { *driver_status = 1 }; // cudaDriverEntryPointSymbolNotFound
+    }
+    SUCCESS
+}
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPoint(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    cudaGetDriverEntryPointByVersion(symbol, func_ptr, 12060, flags, driver_status)
+}
 #[no_mangle] pub extern "C" fn cudaDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CudaError {
     if !least.is_null() { unsafe { *least = 0 } }
     if !greatest.is_null() { unsafe { *greatest = -1 } }
@@ -349,10 +375,24 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
         r.launch(func as usize, [grid.x, grid.y, grid.z], [block.x, block.y, block.z], args as *const *const c_void, smem as u32, s)
     })
 }
+#[repr(C)] struct LaunchAttribute { id: c_int, _pad: [u8; 4], val: [u64; 8] }
 #[repr(C)] pub struct LaunchConfig { grid: Dim3, block: Dim3, smem: usize, stream: *mut c_void, attrs: *mut c_void, num_attrs: u32 }
 #[no_mangle] pub extern "C" fn cudaLaunchKernelExC(cfg: *const LaunchConfig, func: *const c_void, args: *mut *mut c_void) -> CudaError {
     if cfg.is_null() { return record(INVALID_VALUE); }
     let c = unsafe { &*cfg };
+    if c.num_attrs > 0 && !c.attrs.is_null() {
+        let attrs = unsafe { std::slice::from_raw_parts(c.attrs as *const LaunchAttribute, c.num_attrs as usize) };
+        for a in attrs {
+            if a.id == 4 { // cudaLaunchAttributeClusterDimension: Metal has no multi-CTA clusters
+                let x = (a.val[0] & 0xffff_ffff) as u32;
+                let y = (a.val[0] >> 32) as u32;
+                let z = (a.val[1] & 0xffff_ffff) as u32;
+                if x == 0 || y == 0 || z == 0 || (x as u64) * (y as u64) * (z as u64) > 1 {
+                    return record(INVALID_CLUSTER_SIZE);
+                }
+            }
+        }
+    }
     cudaLaunchKernel(func, c.grid, c.block, args, c.smem, c.stream)
 }
 #[no_mangle] pub extern "C" fn cudaLaunchCooperativeKernel(func: *const c_void, grid: Dim3, block: Dim3, args: *mut *mut c_void, smem: usize, stream: *mut c_void) -> CudaError {
