@@ -7,8 +7,11 @@
 #include <stdint.h>
 #include <vector_types.h>
 
+#ifndef MVCC_CUUINT_TYPEDEFS
+#define MVCC_CUUINT_TYPEDEFS
 typedef uint32_t cuuint32_t;
 typedef uint64_t cuuint64_t;
+#endif
 
 enum cudaError {
   cudaSuccess = 0,
@@ -151,6 +154,11 @@ enum cudaFuncAttribute {
   cudaFuncAttributeNonPortableClusterSizeAllowed = 14,
   cudaFuncAttributeClusterSchedulingPolicyPreference = 15,
   cudaFuncAttributeMax
+};
+enum cudaSharedCarveout {
+  cudaSharedmemCarveoutDefault = -1,
+  cudaSharedmemCarveoutMaxShared = 100,
+  cudaSharedmemCarveoutMaxL1 = 0
 };
 
 enum cudaDeviceAttr {
@@ -421,5 +429,17 @@ typedef struct cudaLaunchConfig_st { struct dim3 gridDim; struct dim3 blockDim; 
 struct cudaChannelFormatDesc { int x, y, z, w; int f; };
 struct cudaResourceDesc { int resType; unsigned char pad[120]; };
 struct cudaTextureDesc { unsigned char pad[128]; };
+
+enum cudaDriverEntryPointQueryResult {
+  cudaDriverEntryPointSuccess = 0,
+  cudaDriverEntryPointSymbolNotFound = 1,
+  cudaDriverEntryPointVersionNotSufficent = 2
+};
+
+enum cudaGetDriverEntryPointFlags {
+  cudaEnableDefault = 0x0,
+  cudaEnableLegacyStream = 0x1,
+  cudaEnablePerThreadDefaultStream = 0x2
+};
 
 #endif // MVCC_DRIVER_TYPES_H

@@ -2552,6 +2552,15 @@ void Emitter::emitInst(Instruction& I) {
       set(atomic64(A->getPointerOperand(), code, v, "0ul", "nullptr"));
       return;
     }
+    if (T->isDoubleTy()) {
+      bool sub = false;
+      if (A->getOperation() == AtomicRMWInst::FAdd) sub = false;
+      else if (A->getOperation() == AtomicRMWInst::FSub) sub = true;
+      else fail("float atomic on " + ty(T));
+      usedHelpers.insert("atomic64"); usedHelpers.insert("f64"); usesLocks = true;
+      set("__mvcc_atomic_f64(__mvcc_locks, (" + asSpace(ptrAS(A->getPointerOperand())) + " ulong*)(" + val(A->getPointerOperand()) + "), " + v + ", " + (sub ? "true" : "false") + ")");
+      return;
+    }
     switch (A->getOperation()) {
       case AtomicRMWInst::Xchg: op = "atomic_exchange_explicit"; break;
       case AtomicRMWInst::Add: op = "atomic_fetch_add_explicit"; break;
@@ -3169,6 +3178,11 @@ void Emitter::emitIntrinsic(CallInst& CI, StringRef name) {
   if (name.starts_with("llvm.nvvm.ptr.")) { set(arg(0)); return; }  // address space no-ops after normalization
   if (name == "llvm.nvvm.nanosleep") { return; }
   if (name.starts_with("llvm.nvvm.atomic.load.add.f32")) { set("atomic_fetch_add_explicit(" + atomicPtr(CI.getArgOperand(0), T, false, true) + ", " + arg(1) + ", memory_order_relaxed)"); return; }
+  if (name.starts_with("llvm.nvvm.atomic.load.add.f64")) {
+    usedHelpers.insert("atomic64"); usedHelpers.insert("f64"); usesLocks = true;
+    set("__mvcc_atomic_f64(__mvcc_locks, (" + asSpace(ptrAS(CI.getArgOperand(0))) + " ulong*)(" + arg(0) + "), " + arg(1) + ", false)");
+    return;
+  }
   if (name.starts_with("llvm.nvvm.isspacep.shared")) { set("false"); return; }  // after IAS this only remains for genuinely generic pointers which we treat as device
   if (name.starts_with("llvm.nvvm.isspacep.global")) { set("true"); return; }
 

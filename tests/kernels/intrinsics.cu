@@ -2,6 +2,7 @@
 // warp shuffles / votes, integer intrinsics, fp16/bf16 conversions (exhaustive over the 16-bit domain plus
 // rounding ties), atomics under contention, libm-style math with ULP bounds, shared memory + barriers.
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
@@ -601,11 +602,146 @@ static void test_ptx_pack_fp4_pdl() {
   CK(cudaFree(de2)); CK(cudaFree(dpk)); CK(cudaFree(dq)); CK(cudaFree(dcv));
 }
 
+// ------------------------------------------------------------------ double atomics (device + shared)
+__global__ void atomic_f64_kernel(double* g_sum, double* g_bins, double* g_old_sum, double* g_shared_out) {
+  __shared__ double s_bins[8];
+  if (threadIdx.x < 8) s_bins[threadIdx.x] = 0.0;
+  __syncthreads();
+
+  const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bin = threadIdx.x & 7;
+  // Use exact binary64 dyadic values so summation is associative regardless of scheduling order.
+  const double v = (double)(1 + (gid & 15)) * 0.125;
+  double old = atomicAdd(g_sum, v);
+  atomicAdd(g_bins + (gid & 7), v);
+  atomicAdd(g_old_sum, old);
+  atomicAdd(&s_bins[bin], v);
+  __syncthreads();
+
+  if (threadIdx.x < 8) g_shared_out[blockIdx.x * 8 + threadIdx.x] = s_bins[threadIdx.x];
+}
+
+static void test_atomic_f64() {
+  const int blocks = 16, threads = 128, n = blocks * threads;
+  double *g_sum, *g_bins, *g_old_sum, *g_shared;
+  CK(cudaMalloc(&g_sum, sizeof(double)));
+  CK(cudaMalloc(&g_bins, 8 * sizeof(double)));
+  CK(cudaMalloc(&g_old_sum, sizeof(double)));
+  CK(cudaMalloc(&g_shared, blocks * 8 * sizeof(double)));
+  CK(cudaMemset(g_sum, 0, sizeof(double)));
+  CK(cudaMemset(g_bins, 0, 8 * sizeof(double)));
+  CK(cudaMemset(g_old_sum, 0, sizeof(double)));
+  CK(cudaMemset(g_shared, 0, blocks * 8 * sizeof(double)));
+
+  atomic_f64_kernel<<<blocks, threads>>>(g_sum, g_bins, g_old_sum, g_shared);
+
+  double h_sum = 0.0, h_old_sum = 0.0, h_bins[8] = {};
+  std::vector<double> h_shared(blocks * 8);
+  CK(cudaMemcpy(&h_sum, g_sum, sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&h_old_sum, g_old_sum, sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_bins, g_bins, 8 * sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_shared.data(), g_shared, blocks * 8 * sizeof(double), cudaMemcpyDeviceToHost));
+
+  double want_sum = 0.0, want_bins[8] = {};
+  std::vector<double> want_shared(blocks * 8, 0.0);
+  for (int b = 0; b < blocks; ++b) {
+    for (int t = 0; t < threads; ++t) {
+      const int gid = b * threads + t;
+      const double v = (double)(1 + (gid & 15)) * 0.125;
+      want_sum += v;
+      want_bins[gid & 7] += v;
+      want_shared[b * 8 + (t & 7)] += v;
+    }
+  }
+
+  int bad = 0;
+  if (h_sum != want_sum) { fprintf(stderr, "    f64 g_sum got %.17g want %.17g\n", h_sum, want_sum); ++bad; }
+  for (int i = 0; i < 8; ++i) {
+    if (h_bins[i] != want_bins[i]) { fprintf(stderr, "    f64 bin[%d] got %.17g want %.17g\n", i, h_bins[i], want_bins[i]); ++bad; }
+  }
+  for (int i = 0; i < blocks * 8; ++i) {
+    if (h_shared[i] != want_shared[i]) { if (bad < 4) fprintf(stderr, "    f64 shared[%d] got %.17g want %.17g\n", i, h_shared[i], want_shared[i]); ++bad; }
+  }
+  // Old values returned by atomicAdd must be strictly in [0, want_sum) and their sum must be positive.
+  if (!(h_old_sum > 0.0 && h_old_sum < want_sum * (double)n)) {
+    fprintf(stderr, "    f64 old_sum out of range: %.17g\n", h_old_sum);
+    ++bad;
+  }
+  report("atomicAdd(double*) device + shared", bad, 1 + 8 + blocks * 8 + 1);
+  CK(cudaFree(g_sum)); CK(cudaFree(g_bins)); CK(cudaFree(g_old_sum)); CK(cudaFree(g_shared));
+}
+
+// ------------------------------------------------------------------ CUtensorMap + driver entry point query
+__global__ void tmap_param_kernel(const __grid_constant__ CUtensorMap tmap, uint64_t* out) {
+  if (threadIdx.x < 16) out[threadIdx.x] = tmap.opaque[threadIdx.x];
+}
+
+static void test_driver_entry_points_and_tmap() {
+  static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap must be 128 bytes");
+  static_assert(alignof(CUtensorMap) == 64, "CUtensorMap must be 64-byte aligned");
+  static_assert(cudaSharedmemCarveoutDefault == -1 && cudaSharedmemCarveoutMaxL1 == 0 &&
+                cudaSharedmemCarveoutMaxShared == 100, "cudaSharedCarveout enum values");
+
+  int bad = 0;
+  // Query an implemented driver entry point and call it.
+  void* fn = nullptr;
+  cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+  CK(cudaGetDriverEntryPointByVersion("cuDriverGetVersion", &fn, 12000, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSuccess || fn == nullptr) {
+    ++bad;
+  } else {
+    using PFN_cuDriverGetVersion = CUresult (*)(int*);
+    int ver = 0;
+    if (reinterpret_cast<PFN_cuDriverGetVersion>(fn)(&ver) != CUDA_SUCCESS || ver < 12000) ++bad;
+  }
+
+  // Unsupported symbol returns cudaSuccess with SymbolNotFound and nullptr.
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSymbolNotFound || fn != nullptr) ++bad;
+
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &fn, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSymbolNotFound || fn != nullptr) ++bad;
+
+  // Version higher than reported driver version returns VersionNotSufficent.
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPointByVersion("cuDriverGetVersion", &fn, 99999, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointVersionNotSufficent || fn != nullptr) ++bad;
+
+  // Direct call to cuTensorMapEncodeTiled returns CUDA_ERROR_NOT_SUPPORTED.
+  CUtensorMap tmap{};
+  cuuint64_t gdim[2] = {64, 64}, gstr[1] = {64};
+  cuuint32_t bdim[2] = {16, 16}, estr[2] = {1, 1};
+  if (cuTensorMapEncodeTiled(&tmap, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, nullptr, gdim, gstr, bdim, estr,
+                             CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                             CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != 801) {
+    ++bad;
+  }
+
+  // Passing const __grid_constant__ CUtensorMap by value to a kernel preserves its 16 uint64_t words.
+  for (int i = 0; i < 16; ++i) tmap.opaque[i] = 0x1122334455667700ull + (uint64_t)i;
+  uint64_t* dout = nullptr;
+  CK(cudaMalloc(&dout, 16 * sizeof(uint64_t)));
+  tmap_param_kernel<<<1, 32>>>(tmap, dout);
+  uint64_t got[16] = {};
+  CK(cudaMemcpy(got, dout, 16 * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 16; ++i) if (got[i] != tmap.opaque[i]) ++bad;
+  CK(cudaFree(dout));
+
+  report("driver entry points + CUtensorMap", bad, 5 + 16);
+}
+
 int main() {
   printf("intrinsics tests\n");
   test_warp();
   test_cvt();
   test_atomics();
+  test_atomic_f64();
+  test_driver_entry_points_and_tmap();
   test_math();
   test_smem();
   test_int64();

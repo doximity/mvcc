@@ -53,6 +53,32 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
 #[no_mangle] pub extern "C" fn cudaThreadExit() -> CudaError { SUCCESS }
 #[no_mangle] pub extern "C" fn cudaDriverGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
 #[no_mangle] pub extern "C" fn cudaRuntimeGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPointByVersion(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, cuda_version: u32, _flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    if symbol.is_null() || func_ptr.is_null() { return record(INVALID_VALUE); }
+    unsafe { *func_ptr = std::ptr::null_mut() };
+    if cuda_version > 12060 {
+        if !driver_status.is_null() { unsafe { *driver_status = 2 } } // cudaDriverEntryPointVersionNotSufficent
+        return SUCCESS;
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(symbol) }.to_str() else {
+        if !driver_status.is_null() { unsafe { *driver_status = 1 } } // cudaDriverEntryPointSymbolNotFound
+        return SUCCESS;
+    };
+    if let Some(p) = crate::driver_api::lookup_driver_symbol(name) {
+        unsafe { *func_ptr = p };
+        if !driver_status.is_null() { unsafe { *driver_status = 0 } } // cudaDriverEntryPointSuccess
+    } else if !driver_status.is_null() {
+        unsafe { *driver_status = 1 }; // cudaDriverEntryPointSymbolNotFound
+    }
+    SUCCESS
+}
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPoint(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    cudaGetDriverEntryPointByVersion(symbol, func_ptr, 12060, flags, driver_status)
+}
 #[no_mangle] pub extern "C" fn cudaDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CudaError {
     if !least.is_null() { unsafe { *least = 0 } }
     if !greatest.is_null() { unsafe { *greatest = -1 } }
