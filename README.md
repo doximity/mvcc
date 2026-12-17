@@ -110,7 +110,7 @@ Behavior not listed here should match CUDA on an NVIDIA GPU. If it doesn't, plea
 - 64-bit integer atomics are implemented with hashed spinlocks. Concurrent aligned 64-bit loads see either the old or the new value. Atomics on `double`, such as `atomicAdd(double*)`, are compile errors.
 - Device-side `printf` compiles and returns 0 without printing anything, because Metal has no counterpart to CUDA's printf buffer.
 - Inline PTX reads of `%globaltimer`, `%clock` and `%clock64` compile and return 0.
-- `clock()`, dynamic parallelism and grid-wide cooperative-groups synchronization are not available.
+- `clock()`, dynamic parallelism, multi-CTA thread block clusters, and grid-wide cooperative-groups synchronization (`grid_group::sync()`) are not available.
 
 ### Memory and streams
 
@@ -135,7 +135,7 @@ NVIDIA's libraries (cuBLAS, cuDNN, cuFFT, Thrust and the rest) are not included.
 - Host API: 132 runtime API and 18 driver API entry points, covering device queries, memory, copies, streams, events, stream capture, host callbacks, occupancy, profiler stubs and clang's registration hooks.
 - Device code: 69 `llvm.nvvm.*` intrinsic prefixes and 118 libdevice (`__nv_*`) functions.
 - Inline PTX: 34 instructions, including `mma.sync` (12 f16, bf16, s8, fp8, and block-scaled nvfp4/mxf4 variants), `tcgen05`, `mbarrier`, `ldmatrix`, `cp.async`, `cvta`, `griddepcontrol`, `setp`, `lop3`, `prmt` and `shf`.
-- Headers: `cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `curand.h`, `curand_kernel.h`, `nccl.h`, `cub/cub.cuh`, `mvcc/tile.cuh` and the rest of `include/`.
+- Headers: `cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cooperative_groups.h`, `cooperative_groups/reduce.h`, `curand.h`, `curand_kernel.h`, `nccl.h`, `cub/cub.cuh`, `mvcc/tile.cuh` and the rest of `include/`.
 - NCCL: communicators, copy collectives, and AllReduce, Reduce and ReduceScatter (sum or average, on f32 or i32) across the logical devices set by `MVCC_DEVICES`.
 
 Anything outside this surface fails at build time: a missing host API function is a link error, and an unsupported intrinsic, libdevice function or PTX instruction is a compile error that names it. `tools/gen_surface.py` prints the complete list. `tools/gen_diagnostics.py` prints every message the compiler and runtime can produce, with advice on what to do about each one.

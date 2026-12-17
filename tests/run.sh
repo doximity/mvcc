@@ -57,7 +57,7 @@ elif [ -x "$ROOT/build/mvcc-prelude-test" ]; then
 else bad "prelude_test binary missing (run without --no-build)"; fi
 
 step "kernel tests (nvcc -> run)"
-for t in vector_add stream_order intrinsics warp_tile ranks device_graph_tail coherence shard_sched printf_shared globaltimer single_thread_order free_returns curand_philox fma_contract; do
+for t in vector_add stream_order intrinsics cooperative_groups warp_tile ranks device_graph_tail coherence shard_sched printf_shared globaltimer single_thread_order free_returns curand_philox fma_contract; do
   if nvcc -O2 -std=c++17 -o "$OUT/$t" "$ROOT/tests/kernels/$t.cu" >"$OUT/$t.build.log" 2>&1; then
     if [ "$HOST" = 1 ]; then ok "$t: compile"; else run "$t" "$OUT/$t"; fi
   else bad "$t: compile (see $OUT/$t.build.log)"; fi
@@ -68,6 +68,11 @@ else bad "tcgen05_sm100: compile (see $OUT/tcgen05_sm100.build.log)"; fi
 if nvcc -O2 -std=c++17 -arch=sm_120a -DTEST_SM120 -o "$OUT/tcgen05_sm120" "$ROOT/tests/kernels/tcgen05.cu" >"$OUT/tcgen05_sm120.build.log" 2>&1; then
   if [ "$HOST" = 1 ]; then ok "tcgen05_sm120: compile"; else run tcgen05_sm120 "$OUT/tcgen05_sm120"; fi
 else bad "tcgen05_sm120: compile (see $OUT/tcgen05_sm120.build.log)"; fi
+printf '#include <cooperative_groups.h>\n__global__ void k() { cooperative_groups::this_grid().sync(); }\n' >"$OUT/grid_sync_neg.cu"
+if nvcc -O2 -std=c++17 -c -o "$OUT/grid_sync_neg.o" "$OUT/grid_sync_neg.cu" >"$OUT/grid_sync_neg.build.log" 2>&1; then
+  bad "grid_group::sync() was expected to fail at compile time (see $OUT/grid_sync_neg.build.log)"
+elif grep -q 'not supported on Metal' "$OUT/grid_sync_neg.build.log"; then ok "grid_group::sync() rejected at compile time"
+else bad "grid_group::sync() compile error lacked message (see $OUT/grid_sync_neg.build.log)"; fi
 step "install prefix (Homebrew layout)"
 PREFIX="$OUT/prefix"
 rm -rf "$PREFIX"

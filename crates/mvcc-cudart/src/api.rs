@@ -349,10 +349,24 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
         r.launch(func as usize, [grid.x, grid.y, grid.z], [block.x, block.y, block.z], args as *const *const c_void, smem as u32, s)
     })
 }
+#[repr(C)] struct LaunchAttribute { id: c_int, _pad: [u8; 4], val: [u64; 8] }
 #[repr(C)] pub struct LaunchConfig { grid: Dim3, block: Dim3, smem: usize, stream: *mut c_void, attrs: *mut c_void, num_attrs: u32 }
 #[no_mangle] pub extern "C" fn cudaLaunchKernelExC(cfg: *const LaunchConfig, func: *const c_void, args: *mut *mut c_void) -> CudaError {
     if cfg.is_null() { return record(INVALID_VALUE); }
     let c = unsafe { &*cfg };
+    if c.num_attrs > 0 && !c.attrs.is_null() {
+        let attrs = unsafe { std::slice::from_raw_parts(c.attrs as *const LaunchAttribute, c.num_attrs as usize) };
+        for a in attrs {
+            if a.id == 4 { // cudaLaunchAttributeClusterDimension: Metal has no multi-CTA clusters
+                let x = (a.val[0] & 0xffff_ffff) as u32;
+                let y = (a.val[0] >> 32) as u32;
+                let z = (a.val[1] & 0xffff_ffff) as u32;
+                if x == 0 || y == 0 || z == 0 || (x as u64) * (y as u64) * (z as u64) > 1 {
+                    return record(INVALID_CLUSTER_SIZE);
+                }
+            }
+        }
+    }
     cudaLaunchKernel(func, c.grid, c.block, args, c.smem, c.stream)
 }
 #[no_mangle] pub extern "C" fn cudaLaunchCooperativeKernel(func: *const c_void, grid: Dim3, block: Dim3, args: *mut *mut c_void, smem: usize, stream: *mut c_void) -> CudaError {
