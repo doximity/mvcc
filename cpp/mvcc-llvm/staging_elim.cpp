@@ -2657,7 +2657,7 @@ bool StagingElim::emitFromStir() {
         Function* cf = CI->getCalledFunction();
         if (!cf) { ok = false; why = "an indirect call in the K loop"; break; }
         StringRef n = cf->getName();
-        if (isBarrierName(n)) { bars.push_back(CI); continue; }
+        if (isBarrierName(n) && CI->getType()->isVoidTy()) { bars.push_back(CI); continue; }
         if (n.starts_with("llvm.nvvm.cp.async.commit") || n.starts_with("llvm.nvvm.cp.async.wait")) { ctl.push_back(CI); continue; }
         if (n.starts_with("__mvcc_tp_") || n.starts_with("llvm.nvvm.shfl.") || n.starts_with("llvm.nvvm.read.ptx.sreg") || n.starts_with("llvm.nvvm.bar.warp.sync") || n.starts_with("llvm.lifetime.") || n.starts_with("llvm.experimental.noalias.scope.decl") || n.starts_with("llvm.assume") || n.starts_with("llvm.dbg.")) continue;
         if (n.starts_with("__nv_")) { bool ptr = false; for (Value* a : CI->args()) ptr = ptr || a->getType()->isPointerTy(); if (!ptr) continue; }   // libdevice math: pure unless it writes through a pointer

@@ -1175,6 +1175,7 @@ private:
   bool usesZeroPage = false;     // current kernel references __mvcc_zero (set while emitting the body)
   bool usesLocks = false;        // current kernel uses 64-bit atomics (lock table at [[buffer(4)]])
   bool usesTmem = false;         // current kernel uses Blackwell tcgen05 Tensor Memory (256 KiB per CTA)
+  bool usesBarRed = false;       // current kernel uses __syncthreads_count/_and/_or (threadgroup accumulator)
   bool usesGlobals = false;      // current kernel references the module globals buffer
   std::map<const GlobalVariable*, unsigned> globalOffsets;  // buffered globals -> byte offset in the globals buffer
   const KernelABI* curAbi = nullptr;  // parameter layout while emitting a kernel body
@@ -1806,7 +1807,7 @@ void Emitter::layoutSharedMemory(Function& Fn) {
 }
 
 void Emitter::emitKernel(Function& Fn) {
-  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false; usesTmem = false;
+  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false; usesTmem = false; usesBarRed = false;
   uniqueRet = nullptr;
   for (BasicBlock& BB : Fn) if (isa<ReturnInst>(BB.getTerminator())) { uniqueRet = &BB; break; }
   curGraphLaunchExecOffsets.clear();
@@ -1961,6 +1962,7 @@ void Emitter::emitKernel(Function& Fn) {
     k += "  if ((__tid.x | __tid.y | __tid.z) == 0u) *__tmem_alloc = 0u;\n";
     k += "  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n";
   }
+  if (usesBarRed) k += "  threadgroup atomic_uint __mvcc_bar_acc;\n";
   k += prologue + decls + body + "}\n\n";
   kernelsOut += k;
   abi.deviceGraphLaunchExecOffsets = std::move(curGraphLaunchExecOffsets);
@@ -3105,6 +3107,33 @@ void Emitter::emitIntrinsic(CallInst& CI, StringRef name) {
   auto sr = sregs.find(name.str());
   if (sr != sregs.end()) { set(sr->second); return; }
 
+  if (name.starts_with("llvm.nvvm.barrier.cta.red.") ||
+      name == "llvm.nvvm.barrier0.popc" || name == "llvm.nvvm.barrier0.and" || name == "llvm.nvvm.barrier0.or") {
+    const bool isPopc = name.contains(".popc");
+    const bool isAnd  = name.contains(".and");
+    const bool isOr   = name.contains(".or");
+    if (!isPopc && !isAnd && !isOr) fail("unsupported intrinsic: " + name.str());
+    usesBarRed = true;
+    Value* predV = CI.getArgOperand(CI.arg_size() - 1);
+    std::string pred = predV->getType()->isIntegerTy(1) ? val(predV) : ("(" + val(predV) + " != 0u)");
+    line("{ bool __bp = " + pred + ";");
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+    line("  if ((__tid.x | __tid.y | __tid.z) == 0u) atomic_store_explicit(&__mvcc_bar_acc, " + std::string(isAnd ? "1u" : "0u") + ", memory_order_relaxed);");
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup);");
+    if (isPopc) {
+      line("  uint __bc = simd_sum(__bp ? 1u : 0u);");
+      line("  if (__lane == 0u && __bc != 0u) atomic_fetch_add_explicit(&__mvcc_bar_acc, __bc, memory_order_relaxed);");
+    } else if (isAnd) {
+      line("  if (!simd_all(__bp) && __lane == 0u) atomic_store_explicit(&__mvcc_bar_acc, 0u, memory_order_relaxed);");
+    } else {
+      line("  if (simd_any(__bp) && __lane == 0u) atomic_store_explicit(&__mvcc_bar_acc, 1u, memory_order_relaxed);");
+    }
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }");
+    std::string resE = "atomic_load_explicit(&__mvcc_bar_acc, memory_order_relaxed)";
+    if (T->isIntegerTy(1)) resE = "(" + resE + " != 0u)";
+    set(resE);
+    return;
+  }
   if (name.starts_with("llvm.nvvm.barrier") || name == "llvm.nvvm.barrier0" || name.starts_with("llvm.nvvm.bar.sync")) {
     line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); return;
   }
@@ -3916,7 +3945,7 @@ void Emitter::emitInlineAsm(CallInst& CI) {
       line(guard + outLV(reg(in.ops[0])) + " = " + e + ";");
       continue;
     }
-    if (m == "bar" || m == "barrier") { line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); continue; }
+    if ((m == "bar" || m == "barrier") && !in.hasMod("red")) { line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); continue; }
     if (m == "membar" || m == "fence") { line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);"); continue; }
     if (m == "prefetch" || m == "prefetchu") {
       // PTX cache hint. Metal has no L2 prefetch; a discarded volatile device load touches the line

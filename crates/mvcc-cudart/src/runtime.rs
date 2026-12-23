@@ -35,6 +35,9 @@ fn malloc_budget_frac() -> f64 {
         .unwrap_or(MALLOC_BUDGET_FRAC)
 }
 const FIRST_USER_STREAM: u64 = 16;
+/// Shared memory a block may use without opting in (CUDA's 48 KB); more needs cudaFuncSetAttribute, as on NVIDIA.
+/// Launches above the device's threadgroup memory run from the spill build.
+pub const SMEM_DEFAULT_LIMIT: u32 = 49152;
 /// Most shared memory a block may use through the spill build (sm_90's opt-in limit; cudaDevAttrMaxSharedMemoryPerBlockOptin).
 pub const MAX_SPILL_SMEM: u32 = 232448;
 /// Device-side copies/fills up to this size are done by the CPU when the stream is idle.
@@ -790,11 +793,19 @@ impl Runtime {
         Ok((k, kp))
     }
 
+    /// Dynamic shared memory limit for `k`: the opt-in value set by `cudaFuncSetAttribute`, or CUDA's 48 KB default
+    /// minus the kernel's static shared memory footprint.
+    pub fn max_dynamic_smem(&self, k: &KernelRef) -> u32 {
+        let static_floor = self.modules[k.module].static_smem_floor(&k.name);
+        if k.max_dynamic_smem > 0 { k.max_dynamic_smem } else { SMEM_DEFAULT_LIMIT.saturating_sub(static_floor) }
+    }
+
     pub fn launch(&mut self, host_fn: usize, grid: [u32; 3], block: [u32; 3], args: *const *const c_void, smem: u32, sid: u64) -> CudaError {
         if self.failed.is_some() { return ILLEGAL_ADDRESS; }
         let (k, mut kp) = match self.kernel_pipeline(host_fn) { Ok(x) => x, Err(e) => return e };
         let threads = block[0] as u64 * block[1] as u64 * block[2] as u64;
         if threads == 0 || grid.iter().any(|g| *g == 0) { return INVALID_CONFIGURATION; }
+        if smem > self.max_dynamic_smem(&k) { return INVALID_VALUE; }
         // Recovered body reserves conversion scratch (sized for recovered_max_threads) next to static shared
         // memory. A launch that exceeds that thread count, or that no longer fits in threadgroup memory with the
         // scratch, runs the exact twin. Dynamic shared uses the proved footprint (dyn_smem_used / relocate);
@@ -835,7 +846,7 @@ impl Runtime {
         let total_smem = kp.abi.static_smem + smem;
         // Beyond threadgroup memory (or Blackwell tcgen05 Tensor Memory): the spill build keeps the block's shared
         // memory (and 256 KiB TMEM when `tmem` is set) in a slot of a device-memory pool (prelude, "spill build").
-        if total_smem > self.info.max_tg_mem || kp.abi.tmem {
+        if total_smem.saturating_add(kp.static_tg_mem) > self.info.max_tg_mem || kp.abi.tmem {
             if total_smem > MAX_SPILL_SMEM {
                 eprintln!("[MVCC] launch of {} needs {} bytes of shared memory ({} static + {} dynamic); the limit is {}", k.name, total_smem, kp.abi.static_smem, smem, MAX_SPILL_SMEM);
                 return INVALID_VALUE;
@@ -1087,7 +1098,9 @@ impl Runtime {
         let new_kp = if func.is_null() {
             None
         } else {
-            Some(match self.kernel_pipeline(func as usize) { Ok((_, kp)) => kp, Err(e) => return e })
+            let (k, kp) = match self.kernel_pipeline(func as usize) { Ok(x) => x, Err(e) => return e };
+            if smem > self.max_dynamic_smem(&k) { return INVALID_VALUE; }
+            Some(kp)
         };
         let Some(e) = self.execs.get_mut(&exec) else { return INVALID_RESOURCE_HANDLE };
         let Op::Kernel { kp, params, grid: g, block: b, tg_mem } = &mut e.ops[idx] else { return INVALID_VALUE };

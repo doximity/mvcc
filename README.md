@@ -133,7 +133,7 @@ NVIDIA's libraries (cuBLAS, cuDNN, cuFFT, Thrust and the rest) are not included.
 ## Supported CUDA surface
 
 - Host API: 134 runtime API and 19 driver API entry points, covering device queries, memory, copies, streams, events, stream capture, host callbacks, occupancy, profiler stubs and clang's registration hooks.
-- Device code: 72 `llvm.nvvm.*` intrinsic prefixes and 118 libdevice (`__nv_*`) functions.
+- Device code: 76 `llvm.nvvm.*` intrinsic prefixes and 118 libdevice (`__nv_*`) functions.
 - Inline PTX: 34 instructions, including `mma.sync` (12 f16, bf16, s8, fp8, and block-scaled nvfp4/mxf4 variants), `tcgen05`, `mbarrier`, `ldmatrix`, `cp.async`, `cvta`, `griddepcontrol`, `setp`, `lop3`, `prmt` and `shf`.
 - Headers: `cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cooperative_groups.h`, `cooperative_groups/reduce.h`, `curand.h`, `curand_kernel.h`, `nccl.h`, `cub/cub.cuh`, `mvcc/tile.cuh` and the rest of `include/`.
 - NCCL: communicators, copy collectives, and AllReduce, Reduce and ReduceScatter (sum or average, on f32 or i32) across the logical devices set by `MVCC_DEVICES`.

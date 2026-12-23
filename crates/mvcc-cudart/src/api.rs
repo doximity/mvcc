@@ -119,9 +119,6 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
 #[no_mangle] pub extern "C" fn cudaMemPoolSetAttribute(_p: *mut c_void, _a: c_int, _v: *mut c_void) -> CudaError { SUCCESS }
 #[no_mangle] pub extern "C" fn cudaMemPoolGetAttribute(_p: *mut c_void, _a: c_int, _v: *mut c_void) -> CudaError { record(NOT_SUPPORTED) }
 
-/// Shared memory a block may use without opting in (CUDA's 48 KB); more needs cudaFuncSetAttribute, as on NVIDIA.
-/// Launches above the device's threadgroup memory run from the spill build (runtime.rs).
-const SMEM_DEFAULT_LIMIT: u32 = 49152;
 #[repr(C)]
 struct DeviceFacts { name: *const c_char, total_mem: u64, core_count: u32, max_tg_mem: u32, max_threads_per_core: u32, major: u32, minor: u32, registry_id: u64 }
 extern "C" { fn mvcc_fill_device_prop(p: *mut c_void, f: *const DeviceFacts); }
@@ -370,6 +367,7 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
 
 #[no_mangle] pub extern "C" fn cudaLaunchKernel(func: *const c_void, grid: Dim3, block: Dim3, args: *mut *mut c_void, smem: usize, stream: *mut c_void) -> CudaError {
     STATS_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if smem > u32::MAX as usize { return record(INVALID_VALUE); }
     with(|r| {
         let s = match sid(r, stream) { Ok(s) => s, Err(e) => return e };
         r.launch(func as usize, [grid.x, grid.y, grid.z], [block.x, block.y, block.z], args as *const *const c_void, smem as u32, s)
@@ -422,9 +420,8 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
     if attr.is_null() { return record(INVALID_VALUE); }
     with(|r| {
         let (k, kp) = match r.kernel_pipeline(func as usize) { Ok(x) => x, Err(e) => return e };
-        let static_floor = r.modules[k.module].static_smem_floor(&k.name);
         let a = FuncAttributes { shared: r.modules[k.module].static_smem_running(&k.name) as usize, const_: 0, local: 0, max_threads: kp.max_threads as c_int, num_regs: if kp.max_threads >= 1024 { 32 } else { 128 }, ptx: 89, bin: 89, cache_ca: 0,
-            max_dyn: if k.max_dynamic_smem > 0 { k.max_dynamic_smem as c_int } else { (SMEM_DEFAULT_LIMIT - static_floor.min(SMEM_DEFAULT_LIMIT)) as c_int }, carveout: k.preferred_carveout, cluster_must: 0, req_w: 0, req_h: 0, req_d: 0, cluster_policy: 0, non_portable: 0, reserved: [0; 16] };
+            max_dyn: r.max_dynamic_smem(&k) as c_int, carveout: k.preferred_carveout, cluster_must: 0, req_w: 0, req_h: 0, req_d: 0, cluster_policy: 0, non_portable: 0, reserved: [0; 16] };
         unsafe { *attr = a };
         SUCCESS
     })
