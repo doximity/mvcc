@@ -29,8 +29,9 @@ typedef enum cudaError_enum {
 } CUresult;
 
 // TMA tensor map types (Hopper+ sm_90); cuTensorMapEncodeTiled returns CUDA_ERROR_NOT_SUPPORTED on Metal.
+#define CU_TENSOR_MAP_NUM_QWORDS 16
 typedef struct __align__(64) CUtensorMap_st {
-  cuuint64_t opaque[16];
+  cuuint64_t opaque[CU_TENSOR_MAP_NUM_QWORDS];
 } CUtensorMap;
 
 typedef enum CUtensorMapDataType_enum {

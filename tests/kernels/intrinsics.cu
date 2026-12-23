@@ -677,6 +677,7 @@ __global__ void tmap_param_kernel(const __grid_constant__ CUtensorMap tmap, uint
 }
 
 static void test_driver_entry_points_and_tmap() {
+  static_assert(CU_TENSOR_MAP_NUM_QWORDS == 16, "CU_TENSOR_MAP_NUM_QWORDS must be 16");
   static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap must be 128 bytes");
   static_assert(alignof(CUtensorMap) == 64, "CUtensorMap must be 64-byte aligned");
   static_assert(cudaSharedmemCarveoutDefault == -1 && cudaSharedmemCarveoutMaxL1 == 0 &&
@@ -735,12 +736,80 @@ static void test_driver_entry_points_and_tmap() {
   report("driver entry points + CUtensorMap", bad, 5 + 16);
 }
 
+// ------------------------------------------------------------------ atomicInc / atomicDec (device + shared)
+__global__ void atomic_wrap_kernel(unsigned int* g_inc, unsigned int* g_dec, unsigned int* g_inc_hist,
+                                   unsigned int* g_dec_hist, unsigned int* g_oob_inc, unsigned int* g_oob_dec,
+                                   unsigned int* g_oob_res, unsigned int* g_shared_out) {
+  __shared__ unsigned int s_inc;
+  __shared__ unsigned int s_dec;
+  if (threadIdx.x == 0) { s_inc = 0u; s_dec = 3u; }
+  __syncthreads();
+
+  unsigned int oi = atomicInc(g_inc, 3u);
+  unsigned int od = atomicDec(g_dec, 3u);
+  atomicAdd(&g_inc_hist[oi & 3u], 1u);
+  atomicAdd(&g_dec_hist[od & 3u], 1u);
+
+  unsigned int soi = atomicInc(&s_inc, 3u);
+  unsigned int sod = atomicDec(&s_dec, 3u);
+  atomicAdd(&g_shared_out[soi & 3u], 1u);
+  atomicAdd(&g_shared_out[4u + (sod & 3u)], 1u);
+
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    g_oob_res[0] = atomicInc(g_oob_inc, 3u); // old=10 >= 3 -> stores 0, returns 10
+    g_oob_res[1] = *g_oob_inc;
+    g_oob_res[2] = atomicDec(g_oob_dec, 3u); // old=10 > 3 -> stores 3, returns 10
+    g_oob_res[3] = *g_oob_dec;
+  }
+}
+
+static void test_atomic_inc_dec() {
+  const unsigned int blocks = 16, threads = 128, n = blocks * threads; // 2048 = 512 * 4
+  unsigned int *g_inc, *g_dec, *g_inc_hist, *g_dec_hist, *g_oob_inc, *g_oob_dec, *g_oob_res, *g_shared;
+  CK(cudaMalloc(&g_inc, 4)); CK(cudaMalloc(&g_dec, 4));
+  CK(cudaMalloc(&g_inc_hist, 16)); CK(cudaMalloc(&g_dec_hist, 16));
+  CK(cudaMalloc(&g_oob_inc, 4)); CK(cudaMalloc(&g_oob_dec, 4));
+  CK(cudaMalloc(&g_oob_res, 16)); CK(cudaMalloc(&g_shared, 32));
+  unsigned int z = 0u, three = 3u, ten = 10u;
+  CK(cudaMemcpy(g_inc, &z, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(g_dec, &three, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(g_inc_hist, 0, 16)); CK(cudaMemset(g_dec_hist, 0, 16));
+  CK(cudaMemcpy(g_oob_inc, &ten, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(g_oob_dec, &ten, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(g_oob_res, 0, 16)); CK(cudaMemset(g_shared, 0, 32));
+
+  atomic_wrap_kernel<<<blocks, threads>>>(g_inc, g_dec, g_inc_hist, g_dec_hist, g_oob_inc, g_oob_dec, g_oob_res, g_shared);
+
+  unsigned int h_inc = 99u, h_dec = 99u, h_ih[4] = {}, h_dh[4] = {}, h_oob[4] = {}, h_sh[8] = {};
+  CK(cudaMemcpy(&h_inc, g_inc, 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&h_dec, g_dec, 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_ih, g_inc_hist, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_dh, g_dec_hist, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_oob, g_oob_res, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_sh, g_shared, 32, cudaMemcpyDeviceToHost));
+
+  int bad = 0;
+  if (h_inc != 0u) ++bad;
+  if (h_dec != 3u) ++bad;
+  for (int i = 0; i < 4; ++i) {
+    if (h_ih[i] != n / 4) ++bad;
+    if (h_dh[i] != n / 4) ++bad;
+    if (h_sh[i] != n / 4) ++bad;
+    if (h_sh[4 + i] != n / 4) ++bad;
+  }
+  if (h_oob[0] != 10u || h_oob[1] != 0u || h_oob[2] != 10u || h_oob[3] != 3u) ++bad;
+  report("atomicInc/atomicDec device + shared", bad, 2 + 16 + 4);
+  CK(cudaFree(g_inc)); CK(cudaFree(g_dec)); CK(cudaFree(g_inc_hist)); CK(cudaFree(g_dec_hist));
+  CK(cudaFree(g_oob_inc)); CK(cudaFree(g_oob_dec)); CK(cudaFree(g_oob_res)); CK(cudaFree(g_shared));
+}
+
 int main() {
   printf("intrinsics tests\n");
   test_warp();
   test_cvt();
   test_atomics();
   test_atomic_f64();
+  test_atomic_inc_dec();
   test_driver_entry_points_and_tmap();
   test_math();
   test_smem();

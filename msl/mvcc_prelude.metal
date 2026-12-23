@@ -168,6 +168,30 @@ __MVCC_ATOMIC_FMM(device) __MVCC_ATOMIC_FMM(threadgroup)
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------
+// Wrapping unsigned 32-bit atomics (CUDA atomicInc / atomicDec; LLVM atomicrmw uinc_wrap / udec_wrap).
+// Lock-free CAS loop; safe under Metal's lockstep SIMD execution because at least one contending lane makes progress.
+// ---------------------------------------------------------------------------------------------------------------
+#if MVCC_NEED_atomic_wrap
+#define __MVCC_ATOMIC_WRAP(AS)                                                                       \
+  inline uint __mvcc_atomic_uinc_wrap(AS atomic_uint* p, uint lim) {                                 \
+    uint old = atomic_load_explicit(p, memory_order_relaxed);                                        \
+    for (;;) {                                                                                       \
+      uint nv = (old >= lim) ? 0u : (old + 1u);                                                      \
+      if (atomic_compare_exchange_weak_explicit(p, &old, nv, memory_order_relaxed, memory_order_relaxed)) return old; \
+    }                                                                                                \
+  }                                                                                                  \
+  inline uint __mvcc_atomic_udec_wrap(AS atomic_uint* p, uint lim) {                                 \
+    uint old = atomic_load_explicit(p, memory_order_relaxed);                                        \
+    for (;;) {                                                                                       \
+      uint nv = (old == 0u || old > lim) ? lim : (old - 1u);                                         \
+      if (atomic_compare_exchange_weak_explicit(p, &old, nv, memory_order_relaxed, memory_order_relaxed)) return old; \
+    }                                                                                                \
+  }
+__MVCC_ATOMIC_WRAP(device) __MVCC_ATOMIC_WRAP(threadgroup)
+#undef __MVCC_ATOMIC_WRAP
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------
 // 64-bit atomics. Apple GPUs have no 64-bit atomic RMW/CAS, so each operation takes one of 16K runtime-provided
 // spinlocks (hashed by address, [[buffer(4)]]) around a plain aligned 8-byte read-modify-write. Acquire and
 // release happen in the same loop iteration, so lockstep SIMD lanes contending for one lock cannot starve the

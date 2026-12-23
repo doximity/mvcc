@@ -2581,6 +2581,12 @@ void Emitter::emitInst(Instruction& I) {
         set(fn + "(" + atomicPtr(A->getPointerOperand(), T, false, false) .substr(0) + ", " + v + ")");
         return;
       }
+      case AtomicRMWInst::UIncWrap: case AtomicRMWInst::UDecWrap: {
+        usedHelpers.insert("atomic_wrap");
+        std::string fn = A->getOperation() == AtomicRMWInst::UIncWrap ? "__mvcc_atomic_uinc_wrap" : "__mvcc_atomic_udec_wrap";
+        set(fn + "(" + atomicPtr(A->getPointerOperand(), T, false, false) + ", " + v + ")");
+        return;
+      }
       default: fail("unsupported atomicrmw operation");
     }
     if (T->isFloatTy() && !fp) fail("bitwise atomic on float");
@@ -3181,6 +3187,16 @@ void Emitter::emitIntrinsic(CallInst& CI, StringRef name) {
   if (name.starts_with("llvm.nvvm.atomic.load.add.f64")) {
     usedHelpers.insert("atomic64"); usedHelpers.insert("f64"); usesLocks = true;
     set("__mvcc_atomic_f64(__mvcc_locks, (" + asSpace(ptrAS(CI.getArgOperand(0))) + " ulong*)(" + arg(0) + "), " + arg(1) + ", false)");
+    return;
+  }
+  if (name.starts_with("llvm.nvvm.atomic.load.inc.32")) {
+    usedHelpers.insert("atomic_wrap");
+    set("__mvcc_atomic_uinc_wrap(" + atomicPtr(CI.getArgOperand(0), T, false, false) + ", " + arg(1) + ")");
+    return;
+  }
+  if (name.starts_with("llvm.nvvm.atomic.load.dec.32")) {
+    usedHelpers.insert("atomic_wrap");
+    set("__mvcc_atomic_udec_wrap(" + atomicPtr(CI.getArgOperand(0), T, false, false) + ", " + arg(1) + ")");
     return;
   }
   if (name.starts_with("llvm.nvvm.isspacep.shared")) { set("false"); return; }  // after IAS this only remains for genuinely generic pointers which we treat as device
