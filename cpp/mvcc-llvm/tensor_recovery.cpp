@@ -1015,7 +1015,28 @@ void KernelRecovery::pairMmas() {
       if (f.size() != 4) continue;
       best = o; break;
     }
-    if (!best) { m->fail(x2why.empty() ? "no partner mma shares A and the other half of the B ldmatrix (recovery pairs n8 tiles into 16-wide blocks)" : "B operand: " + x2why); continue; }
+    if (!best) {
+      // A lone ldmatrix.x2 B tile with no n8 partner in the warp (e.g. small-N decode kernels): zero-pad columns
+      // 8-15 through the same solo register block analyzeOperands uses, so D = C + A.[B 0] still runs on TensorOps.
+      bool allX2 = x2why.empty() && !m->bSrc.empty();
+      for (LdRec* l : m->bSrc) if (l->nx != 2 || l->composite()) allX2 = false;
+      if (allX2) {
+        std::vector<Value*> key = {m->b[0], m->b[1]};
+        auto it = regBTuple.find(key);
+        LdRec* rec = nullptr;
+        if (it != regBTuple.end()) {
+          rec = it->second.first;
+        } else {
+          Value* z = ConstantInt::get(Type::getInt32Ty(F.getContext()), 0);
+          rec = regBlock({m->b[0], m->b[1], z, z}, 1);
+          rec->solo = true;
+          regBTuple[key] = {rec, 0};
+        }
+        m->bSrc = {rec}; m->bPerm[0] = 0; m->bPerm[1] = 1; m->solo = true; m->nh = 0;
+        continue;
+      }
+      m->fail(x2why.empty() ? "no partner mma shares A and the other half of the B ldmatrix (recovery pairs n8 tiles into 16-wide blocks)" : "B operand: " + x2why); continue;
+    }
     // lower pair of fields -> nh 0 (n 0-7 of the block)
     int mMin = std::min(m->bPerm[0], m->bPerm[1]), oMin = std::min(best->bPerm[0], best->bPerm[1]);
     m->nh = mMin < oMin ? 0 : 1; best->nh = 1 - m->nh;
