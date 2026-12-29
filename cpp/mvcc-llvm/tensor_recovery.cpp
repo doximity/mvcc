@@ -121,7 +121,7 @@ struct LdRec {
   LdRec* mergedInto = nullptr;                // x2 part: the composite it belongs to (the part itself is not rewritten)
   bool composite() const { return !parts.empty(); }
   Value* slotWord[4] = {nullptr, nullptr, nullptr, nullptr};  // after rewrite: the block's words in slot order
-  MmaRec* firstUse = nullptr;                 // register block: the consumer the conversion is placed before
+  Instruction* firstUse = nullptr;            // register block: insertion point for the slot conversion
   // Register block whose words are 32-bit loads that are, in every warp w, the mma.sync fragment of a row-major
   // tile at byte address devBase[w] with a row pitch of devLd[w] elements (proveDeviceBlocks), in device memory
   // (devShared false) or shared memory.
@@ -1416,7 +1416,18 @@ void KernelRecovery::validateFixpoint() {
       for (FusedOp* c : us) {
         bool all = true;
         for (FusedOp* o : us) if (o != c && !DT.dominates(c->lastMma->CI, o->lastMma->CI)) { all = false; break; }
-        if (all) { ld->firstUse = c->lastMma; break; }
+        if (all) { ld->firstUse = c->lastMma->CI; break; }
+      }
+      if (!ld->firstUse && !us.empty()) {
+        // No single consumer dominates the others (e.g. a fragment loaded once before two sequential loops):
+        // place the warp-level slot conversion at the nearest common dominator if all register words dominate it.
+        BasicBlock* ncd = us[0]->lastMma->CI->getParent();
+        for (size_t i = 1; i < us.size() && ncd; i++) ncd = DT.findNearestCommonDominator(ncd, us[i]->lastMma->CI->getParent());
+        Instruction* ip = ncd ? ncd->getTerminator() : nullptr;
+        bool ok = ip != nullptr;
+        for (Value* w : ld->regWords) if (auto* I = dyn_cast<Instruction>(w)) if (!DT.dominates(I, ip)) { ok = false; break; }
+        for (FusedOp* o : us) if (ok && !DT.dominates(ip, o->lastMma->CI)) ok = false;
+        if (ok) ld->firstUse = ip;
       }
       if (!ld->firstUse) for (FusedOp* o : us) drop.insert(o);
     }
@@ -1622,9 +1633,9 @@ void KernelRecovery::rewrite() {
   for (LdRec* ld : usedLds) {
     if (!ld->reg || ld->devUsed) continue;
     const bool e8 = eight.count(ld);
-    IRBuilder<> B(ld->firstUse->CI);
+    IRBuilder<> B(ld->firstUse);
     CallInst* nc = B.CreateCall(e8 ? f2s8 : f2s, {cst(ld->kind), ld->regWords[0], ld->regWords[1], ld->regWords[2], ld->regWords[3]});
-    nc->setDebugLoc(ld->firstUse->CI->getDebugLoc());
+    nc->setDebugLoc(ld->firstUse->getDebugLoc());
     for (int i = 0; i < 4; i++) ld->slotWord[i] = B.CreateExtractValue(nc, i);
     note(std::string("register-built ") + (ld->kind == 0 ? "A" : "B") + " block moved into slot order at its first mma (" + (e8 ? "4 simd shuffles per 16x32 8-bit block)" : "8 simd shuffles per 16x16 block)"));
   }

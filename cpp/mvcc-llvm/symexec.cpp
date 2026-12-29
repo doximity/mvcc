@@ -1115,16 +1115,28 @@ bool Arena::implies(EP a, EP b) const {
   if (isTrue(b) || a == b || isFalse(a)) return true;
   auto it = impliesMemo.find({a, b});
   if (it != impliesMemo.end()) return it->second;
+  const bool top = (logicDepth == 0);
+  if (top) { logicSteps = 0; logicAborted = false; }
+  if (++logicSteps > kLogicStepBudget) { logicAborted = true; return false; }
+  logicDepth++;
   const bool r = impliesRaw(a, b);
-  impliesMemo[{a, b}] = r;
+  logicDepth--;
+  if (!logicAborted) impliesMemo[{a, b}] = r;
+  if (top) logicAborted = false;
   return r;
 }
 bool Arena::disjoint(EP a, EP b) const {
   if (isFalse(a) || isFalse(b)) return true;
   auto it = disjointMemo.find({a, b});
   if (it != disjointMemo.end()) return it->second;
+  const bool top = (logicDepth == 0);
+  if (top) { logicSteps = 0; logicAborted = false; }
+  if (++logicSteps > kLogicStepBudget) { logicAborted = true; return false; }
+  logicDepth++;
   const bool r = disjointRaw(a, b);
-  disjointMemo[{a, b}] = r;
+  logicDepth--;
+  if (!logicAborted) disjointMemo[{a, b}] = r;
+  if (top) logicAborted = false;
   return r;
 }
 bool Arena::impliesRaw(EP a, EP b) const {
@@ -1132,7 +1144,11 @@ bool Arena::impliesRaw(EP a, EP b) const {
   auto isOr = [](EP c) { return c->k == EK::Op && c->op == Instruction::Or && c->ty->isIntegerTy(1); };
   if (isOr(a)) return implies(a->args[0], b) && implies(a->args[1], b);
   if (isOr(b)) return implies(a, b->args[0]) || implies(a, b->args[1]);
-  if (isGuardSym(*this, b)) return implies(a, guardDefs[symbols[b->sym].field]);
+  if (isGuardSym(*this, b)) {
+    if (guardExpandDepth >= kGuardExpandLimit) return false;
+    GuardExpandScope s(*this);
+    return implies(a, guardDefs[symbols[b->sym].field]);
+  }
   std::vector<EP> la, lb;
   conjuncts(a, la); conjuncts(b, lb);
   for (EP l : lb) {

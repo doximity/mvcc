@@ -148,10 +148,9 @@ struct Abstractor {
   EP go(EP e, std::string& why) {
     auto it = memo.find(e); if (it != memo.end()) return it->second;
     EP r = nullptr;
-    Uniform Uc{A};
     const bool opaque = e->k == EK::Op || e->k == EK::Call || e->k == EK::Load || e->k == EK::Ite || e->k == EK::Cmp;
     // a polynomial is always taken apart (its atoms may be constant-bearing quotients the executor folded)
-    if (e->k != EK::Poly && Uc.ok(e) && !(opaque && constantBearing(e) && e->ty && (e->ty->isIntegerTy() || e->ty->isPointerTy()))) r = e;
+    if (e->k != EK::Poly && U.ok(e) && !(opaque && constantBearing(e) && e->ty && (e->ty->isIntegerTy() || e->ty->isPointerTy()))) r = e;
     else switch (e->k) {
       case EK::Poly: {
         EP acc = A.mkPoly(e->ty, {});
@@ -168,7 +167,7 @@ struct Abstractor {
         r = acc;
         break;
       }
-      case EK::Sym: { Uniform Ub{A}; Ub.ok(e); why = Ub.blame; return memo[e] = nullptr; }
+      case EK::Sym: { U.blame.clear(); U.ok(e); why = U.blame.empty() ? "a non-uniform symbol" : U.blame; return memo[e] = nullptr; }
       case EK::Const: case EK::Undef: r = e; break;
       case EK::Op: case EK::Cmp: case EK::Ite: case EK::Load: case EK::Call: case EK::Concat: case EK::Bytes: {
         std::vector<EP> args;
@@ -178,8 +177,8 @@ struct Abstractor {
           EP sa = go(e->args[i], why); if (!sa) return memo[e] = nullptr; args.push_back(sa);
         }
         {   // uniform once its operands are, and carrying no constant (a cast of a loaded index): keep
-          EP rb = A.rebuild(e, args); Uniform Ur{A};
-          if (e->k != EK::Load && Ur.ok(rb) && !constantBearing(rb)) { r = rb; break; }
+          EP rb = A.rebuild(e, args);
+          if (e->k != EK::Load && U.ok(rb) && !constantBearing(rb)) { r = rb; break; }
         }
         if (!e->ty || !(e->ty->isIntegerTy() || e->ty->isPointerTy())) {   // a float / vector node: keep with abstracted operands
           r = A.rebuild(e, args); break;

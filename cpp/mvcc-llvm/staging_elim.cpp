@@ -204,12 +204,20 @@ struct Affine { int64_t c0 = 0; std::vector<int64_t> c; };
 
 static bool fitAffine(const std::vector<std::vector<int64_t>>& coords, const std::vector<int64_t>& vals, const std::vector<char>& present, Affine& out) {
   const unsigned n = coords.empty() ? 0 : (unsigned)coords[0].size();
+  // Fast path: constant hole across all present samples (handles >90% of template holes with zero allocations).
+  bool have = false, same = true; int64_t c0 = 0;
+  for (size_t s = 0; s < vals.size(); s++) {
+    if (!present[s]) continue;
+    if (!have) { have = true; c0 = vals[s]; } else if (vals[s] != c0) { same = false; break; }
+  }
+  if (same) { out.c0 = c0; out.c.assign(n, 0); return true; }
   const unsigned m = n + 1;
   // normal equations in long double, rounded, then verified exactly
   std::vector<std::vector<long double>> M(m, std::vector<long double>(m + 1, 0));
+  std::vector<long double> x(m, 1);
   for (size_t s = 0; s < vals.size(); s++) {
     if (!present[s]) continue;
-    std::vector<long double> x(m, 1); for (unsigned i = 0; i < n; i++) x[i + 1] = (long double)coords[s][i];
+    for (unsigned i = 0; i < n; i++) x[i + 1] = (long double)coords[s][i];
     for (unsigned r = 0; r < m; r++) { for (unsigned c = 0; c < m; c++) M[r][c] += x[r] * x[c]; M[r][m] += x[r] * (long double)vals[s]; }
   }
   // Gaussian elimination with free variables set to zero
@@ -496,7 +504,8 @@ struct Shaper {
   }
   EP instRec(Node* u, const std::vector<Affine>& fit, const std::vector<int64_t>& co) {
     if (EP m = instMemo[u->cls]) return m;
-    std::string ck((const char*)&u->cls, sizeof u->cls);
+    std::string ck; ck.reserve(sizeof u->cls + classAffines[u->cls].size() * sizeof(int64_t));
+    ck.append((const char*)&u->cls, sizeof u->cls);
     for (int a : classAffines[u->cls]) ck.append((const char*)&affineVals[a], sizeof(int64_t));
     auto it = instCache.find(ck);
     if (it != instCache.end()) return instMemo[u->cls] = it->second;
@@ -1762,17 +1771,20 @@ bool StagingElim::emitFromStir() {
     Arena::RewriteMemo cmemo;
     std::function<EP(EP)> canon = [&](EP e) { return A.rewrite(e, [&](EP x) -> EP { EP u = A.unwrap(x); return u != x ? canon(u) : nullptr; }, cmemo); };
     for (size_t i = 0; i < S.size(); i++) {
+      EP ins = sh.inst(fit.tmpl, fit.holes, S[i].coords);
+      if (ins == S[i].e) continue;
       // (under the facts and the element's own path condition: the executor dropped from the element's guards the
       // literals that condition implies - the mma of an m-tile runs under `mt * 16 < M`, so row 0's `0 < M` is gone
       // from the element while the template, fitted on every row, carries it)
       const EP under = A.andb(facts, S[i].cond);
-      EP got = canon(foldUnder(A.simplifyUnder(sh.inst(fit.tmpl, fit.holes, S[i].coords), all, &allCache), under)), want = canon(foldUnder(A.simplifyUnder(S[i].e, all, &allCache), under));
+      EP got = canon(foldUnder(A.simplifyUnder(ins, all, &allCache), under)), want = canon(foldUnder(A.simplifyUnder(S[i].e, all, &allCache), under));
       if (got != want) {
         std::string co; for (auto c : S[i].coords) co += (co.empty() ? "" : ",") + std::to_string(c);
         kept(std::string(what) + ": the fitted element expression does not reproduce element " + std::to_string(i) + " at " + coordNames + "=(" + co + ") (" + A.str(got, 5) + " vs " + A.str(want, 5) + ")");
         return false;
       }
     }
+    sh.instCache.clear(); sh.instMemo.clear(); sh.spare.clear(); sh.spareMonos.clear();
     fit.samples = (unsigned)S.size();
     return true;
   };
@@ -1948,11 +1960,14 @@ bool StagingElim::emitFromStir() {
       Arena::RewriteMemo cmemo;
       std::function<EP(EP)> canon = [&](EP e) { return A.rewrite(e, [&](EP x) -> EP { EP u = A.unwrap(x); return u != x ? canon(u) : nullptr; }, cmemo); };
       if (verify) for (size_t i = 0; i < S.size(); i++) {
+        EP ins = sh.inst(fit.tmpl, fit.holes, S[i].coords);
+        if (ins == S[i].e) continue;
         const EP under = A.andb(facts, S[i].cond);
-        EP got = canon(foldUnder(A.simplifyUnder(sh.inst(fit.tmpl, fit.holes, S[i].coords), all, &allCache), under));
+        EP got = canon(foldUnder(A.simplifyUnder(ins, all, &allCache), under));
         EP want = canon(foldUnder(A.simplifyUnder(S[i].e, all, &allCache), under));
         if (got != want) { why = "verify @" + std::to_string(i); return false; }
       }
+      sh.instCache.clear(); sh.instMemo.clear(); sh.spare.clear(); sh.spareMonos.clear();
       fit.samples = (unsigned)S.size();
       return true;
     };

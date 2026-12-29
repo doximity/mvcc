@@ -57,7 +57,7 @@ elif [ -x "$ROOT/build/mvcc-prelude-test" ]; then
 else bad "prelude_test binary missing (run without --no-build)"; fi
 
 step "kernel tests (nvcc -> run)"
-for t in vector_add stream_order intrinsics cooperative_groups warp_tile ranks device_graph_tail coherence shard_sched printf_shared globaltimer single_thread_order free_returns curand_philox fma_contract; do
+for t in vector_add stream_order intrinsics cooperative_groups warp_tile ranks device_graph_tail coherence shard_sched printf_shared globaltimer single_thread_order free_returns curand_philox fma_contract cublas_mpsgraph launch_bounds_p2p; do
   if nvcc -O2 -std=c++17 -o "$OUT/$t" "$ROOT/tests/kernels/$t.cu" >"$OUT/$t.build.log" 2>&1; then
     if [ "$HOST" = 1 ]; then ok "$t: compile"; else run "$t" "$OUT/$t"; fi
   else bad "$t: compile (see $OUT/$t.build.log)"; fi
@@ -96,6 +96,7 @@ else bad "warp_tile diag compile (see $OUT/warp_tile_diag.build.log)"; fi
 if [ "$HOST" != 1 ] && [ -x "$OUT/ranks" ]; then run ranks-4-devices env MVCC_DEVICES=4 "$OUT/ranks"; fi
 # coherent accesses once more with the spin pair on two logical devices (the peer all-reduce of a sharded model)
 if [ "$HOST" != 1 ] && [ -x "$OUT/coherence" ]; then run coherence-2-devices env MVCC_DEVICES=2 "$OUT/coherence"; fi
+if [ "$HOST" != 1 ] && [ -x "$OUT/launch_bounds_p2p" ]; then run launch_bounds_p2p-2-devices env MVCC_DEVICES=2 "$OUT/launch_bounds_p2p"; fi
 # Tensor-pipeline recovery: every mma.sync GEMM must compile recovered, pass vs CPU, and on the exact twins.
 n=$(wc -l "$ROOT"/cpp/mvcc-llvm/{stir,schedule,legality,engine,tensor_recovery,emit}.cpp "$ROOT"/cpp/mvcc-llvm/staging_elim.cpp | tail -1 | awk '{print $1}')
 if [ "$n" -le 9000 ]; then ok "tensor recovery sources: $n lines (budget 9000)";

@@ -1572,6 +1572,7 @@ void runModule(Module& M, const TensorRecoveryOptions& opts, TensorRecoveryResul
     if (F.getName().ends_with("__mvcc_exact")) continue;
     if (done.count(F.getName().str()) || hasTpMma(F) || hasTileMma(F)) {
       const std::string kn = llvm::demangle(F.getName().str());
+      if (hasTpMma(F)) emitFromStir(F, opts, res, kn, kernelMaxThreads(F));
       stir::Program GP = stir::direct::gemm(kn);
       engine::Chosen C = engine::choose(GP);
       std::vector<std::string> schedScratch;
