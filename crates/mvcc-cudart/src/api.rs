@@ -14,7 +14,7 @@ pub struct Dim3 { pub x: u32, pub y: u32, pub z: u32 }
 static RT: OnceLock<Result<Mutex<Runtime>, CudaError>> = OnceLock::new();
 static STATS_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
+pub(crate) fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
     match RT.get_or_init(|| Runtime::new().map(Mutex::new)) {
         Ok(m) => { let mut g = m.lock(); drain_pending(&mut g); Ok(g) }
         Err(e) => Err(*e),
@@ -24,7 +24,7 @@ fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
 fn with<F: FnOnce(&mut Runtime) -> CudaError>(f: F) -> CudaError {
     match rt() { Ok(mut r) => record(f(&mut r)), Err(e) => record(e) }
 }
-fn sid(r: &Runtime, h: *const c_void) -> Result<u64, CudaError> { r.stream_id(h as usize).ok_or(INVALID_RESOURCE_HANDLE) }
+pub(crate) fn sid(r: &Runtime, h: *const c_void) -> Result<u64, CudaError> { r.stream_id(h as usize).ok_or(INVALID_RESOURCE_HANDLE) }
 
 // ------------------------------------------------------------------ device
 
@@ -53,6 +53,32 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
 #[no_mangle] pub extern "C" fn cudaThreadExit() -> CudaError { SUCCESS }
 #[no_mangle] pub extern "C" fn cudaDriverGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
 #[no_mangle] pub extern "C" fn cudaRuntimeGetVersion(v: *mut c_int) -> CudaError { if v.is_null() { return record(INVALID_VALUE); } unsafe { *v = 12060 }; SUCCESS }
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPointByVersion(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, cuda_version: u32, _flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    if symbol.is_null() || func_ptr.is_null() { return record(INVALID_VALUE); }
+    unsafe { *func_ptr = std::ptr::null_mut() };
+    if cuda_version > 12060 {
+        if !driver_status.is_null() { unsafe { *driver_status = 2 } } // cudaDriverEntryPointVersionNotSufficent
+        return SUCCESS;
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(symbol) }.to_str() else {
+        if !driver_status.is_null() { unsafe { *driver_status = 1 } } // cudaDriverEntryPointSymbolNotFound
+        return SUCCESS;
+    };
+    if let Some(p) = crate::driver_api::lookup_driver_symbol(name) {
+        unsafe { *func_ptr = p };
+        if !driver_status.is_null() { unsafe { *driver_status = 0 } } // cudaDriverEntryPointSuccess
+    } else if !driver_status.is_null() {
+        unsafe { *driver_status = 1 }; // cudaDriverEntryPointSymbolNotFound
+    }
+    SUCCESS
+}
+#[no_mangle] pub extern "C" fn cudaGetDriverEntryPoint(
+    symbol: *const c_char, func_ptr: *mut *mut c_void, flags: u64, driver_status: *mut c_int,
+) -> CudaError {
+    cudaGetDriverEntryPointByVersion(symbol, func_ptr, 12060, flags, driver_status)
+}
 #[no_mangle] pub extern "C" fn cudaDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CudaError {
     if !least.is_null() { unsafe { *least = 0 } }
     if !greatest.is_null() { unsafe { *greatest = -1 } }
@@ -69,6 +95,20 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
     if can.is_null() { return record(INVALID_VALUE); }
     if !valid_device(d) || !valid_device(p) { return record(INVALID_DEVICE); }
     unsafe { *can = (d != p) as c_int };
+    SUCCESS
+}
+#[no_mangle] pub extern "C" fn cudaDeviceGetP2PAttribute(value: *mut c_int, attr: c_int, src: c_int, dst: c_int) -> CudaError {
+    if value.is_null() { return record(INVALID_VALUE); }
+    if !valid_device(src) || !valid_device(dst) { return record(INVALID_DEVICE); }
+    if src == dst { return record(INVALID_DEVICE); }
+    let v = match attr {
+        1 => 1, // cudaDevP2PAttrPerformanceRank
+        2 => 1, // cudaDevP2PAttrAccessSupported
+        3 => 1, // cudaDevP2PAttrNativeAtomicSupported
+        4 => 0, // cudaDevP2PAttrCudaArrayAccessSupported
+        _ => return record(INVALID_VALUE),
+    };
+    unsafe { *value = v };
     SUCCESS
 }
 #[no_mangle] pub extern "C" fn cudaDeviceEnablePeerAccess(p: c_int, _f: u32) -> CudaError {
@@ -93,9 +133,6 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
 #[no_mangle] pub extern "C" fn cudaMemPoolSetAttribute(_p: *mut c_void, _a: c_int, _v: *mut c_void) -> CudaError { SUCCESS }
 #[no_mangle] pub extern "C" fn cudaMemPoolGetAttribute(_p: *mut c_void, _a: c_int, _v: *mut c_void) -> CudaError { record(NOT_SUPPORTED) }
 
-/// Shared memory a block may use without opting in (CUDA's 48 KB); more needs cudaFuncSetAttribute, as on NVIDIA.
-/// Launches above the device's threadgroup memory run from the spill build (runtime.rs).
-const SMEM_DEFAULT_LIMIT: u32 = 49152;
 #[repr(C)]
 struct DeviceFacts { name: *const c_char, total_mem: u64, core_count: u32, max_tg_mem: u32, max_threads_per_core: u32, major: u32, minor: u32, registry_id: u64 }
 extern "C" { fn mvcc_fill_device_prop(p: *mut c_void, f: *const DeviceFacts); }
@@ -344,15 +381,30 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
 
 #[no_mangle] pub extern "C" fn cudaLaunchKernel(func: *const c_void, grid: Dim3, block: Dim3, args: *mut *mut c_void, smem: usize, stream: *mut c_void) -> CudaError {
     STATS_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if smem > u32::MAX as usize { return record(INVALID_VALUE); }
     with(|r| {
         let s = match sid(r, stream) { Ok(s) => s, Err(e) => return e };
         r.launch(func as usize, [grid.x, grid.y, grid.z], [block.x, block.y, block.z], args as *const *const c_void, smem as u32, s)
     })
 }
+#[repr(C)] struct LaunchAttribute { id: c_int, _pad: [u8; 4], val: [u64; 8] }
 #[repr(C)] pub struct LaunchConfig { grid: Dim3, block: Dim3, smem: usize, stream: *mut c_void, attrs: *mut c_void, num_attrs: u32 }
 #[no_mangle] pub extern "C" fn cudaLaunchKernelExC(cfg: *const LaunchConfig, func: *const c_void, args: *mut *mut c_void) -> CudaError {
     if cfg.is_null() { return record(INVALID_VALUE); }
     let c = unsafe { &*cfg };
+    if c.num_attrs > 0 && !c.attrs.is_null() {
+        let attrs = unsafe { std::slice::from_raw_parts(c.attrs as *const LaunchAttribute, c.num_attrs as usize) };
+        for a in attrs {
+            if a.id == 4 { // cudaLaunchAttributeClusterDimension: Metal has no multi-CTA clusters
+                let x = (a.val[0] & 0xffff_ffff) as u32;
+                let y = (a.val[0] >> 32) as u32;
+                let z = (a.val[1] & 0xffff_ffff) as u32;
+                if x == 0 || y == 0 || z == 0 || (x as u64) * (y as u64) * (z as u64) > 1 {
+                    return record(INVALID_CLUSTER_SIZE);
+                }
+            }
+        }
+    }
     cudaLaunchKernel(func, c.grid, c.block, args, c.smem, c.stream)
 }
 #[no_mangle] pub extern "C" fn cudaLaunchCooperativeKernel(func: *const c_void, grid: Dim3, block: Dim3, args: *mut *mut c_void, smem: usize, stream: *mut c_void) -> CudaError {
@@ -382,9 +434,8 @@ extern "C" fn stream_callback_trampoline(p: *mut c_void) {
     if attr.is_null() { return record(INVALID_VALUE); }
     with(|r| {
         let (k, kp) = match r.kernel_pipeline(func as usize) { Ok(x) => x, Err(e) => return e };
-        let static_floor = r.modules[k.module].static_smem_floor(&k.name);
         let a = FuncAttributes { shared: r.modules[k.module].static_smem_running(&k.name) as usize, const_: 0, local: 0, max_threads: kp.max_threads as c_int, num_regs: if kp.max_threads >= 1024 { 32 } else { 128 }, ptx: 89, bin: 89, cache_ca: 0,
-            max_dyn: if k.max_dynamic_smem > 0 { k.max_dynamic_smem as c_int } else { (SMEM_DEFAULT_LIMIT - static_floor.min(SMEM_DEFAULT_LIMIT)) as c_int }, carveout: k.preferred_carveout, cluster_must: 0, req_w: 0, req_h: 0, req_d: 0, cluster_policy: 0, non_portable: 0, reserved: [0; 16] };
+            max_dyn: r.max_dynamic_smem(&k) as c_int, carveout: k.preferred_carveout, cluster_must: 0, req_w: 0, req_h: 0, req_d: 0, cluster_policy: 0, non_portable: 0, reserved: [0; 16] };
         unsafe { *attr = a };
         SUCCESS
     })

@@ -10,6 +10,7 @@ const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
 const CUDA_ERROR_NOT_INITIALIZED: CUresult = 3;
 const CUDA_ERROR_NO_DEVICE: CUresult = 100;
 const CUDA_ERROR_INVALID_DEVICE: CUresult = 101;
+const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 const CUDA_ERROR_UNKNOWN: CUresult = 999;
 
 fn map(e: crate::error::CudaError) -> CUresult {
@@ -54,3 +55,34 @@ fn map(e: crate::error::CudaError) -> CUresult {
 #[no_mangle] pub extern "C" fn cuMemcpyDtoD(dst: u64, src: u64, n: usize) -> CUresult { map(cudaMemcpy(dst as *mut c_void, src as *const c_void, n, 3)) }
 #[no_mangle] pub extern "C" fn cuGetErrorName(e: CUresult, s: *mut *const c_char) -> CUresult { if s.is_null() { return CUDA_ERROR_INVALID_VALUE; } unsafe { *s = cudaGetErrorName(e) }; CUDA_SUCCESS }
 #[no_mangle] pub extern "C" fn cuGetErrorString(e: CUresult, s: *mut *const c_char) -> CUresult { if s.is_null() { return CUDA_ERROR_INVALID_VALUE; } unsafe { *s = cudaGetErrorString(e) }; CUDA_SUCCESS }
+#[no_mangle] pub extern "C" fn cuTensorMapEncodeTiled(
+    _tensor_map: *mut c_void, _data_type: c_int, _rank: u32, _global_addr: *mut c_void,
+    _global_dim: *const u64, _global_strides: *const u64, _box_dim: *const u32,
+    _element_strides: *const u32, _interleave: c_int, _swizzle: c_int, _l2_promotion: c_int, _oob_fill: c_int,
+) -> CUresult {
+    CUDA_ERROR_NOT_SUPPORTED
+}
+
+pub(crate) fn lookup_driver_symbol(name: &str) -> Option<*mut c_void> {
+    match name {
+        "cuInit" => Some(cuInit as *const () as *mut c_void),
+        "cuDriverGetVersion" => Some(cuDriverGetVersion as *const () as *mut c_void),
+        "cuDeviceGetCount" => Some(cuDeviceGetCount as *const () as *mut c_void),
+        "cuDeviceGet" => Some(cuDeviceGet as *const () as *mut c_void),
+        "cuDeviceGetName" => Some(cuDeviceGetName as *const () as *mut c_void),
+        "cuDeviceTotalMem" => Some(cuDeviceTotalMem as *const () as *mut c_void),
+        "cuDevicePrimaryCtxRetain" => Some(cuDevicePrimaryCtxRetain as *const () as *mut c_void),
+        "cuDevicePrimaryCtxRelease" => Some(cuDevicePrimaryCtxRelease as *const () as *mut c_void),
+        "cuCtxGetCurrent" => Some(cuCtxGetCurrent as *const () as *mut c_void),
+        "cuCtxSetCurrent" => Some(cuCtxSetCurrent as *const () as *mut c_void),
+        "cuCtxSynchronize" => Some(cuCtxSynchronize as *const () as *mut c_void),
+        "cuMemAlloc" => Some(cuMemAlloc as *const () as *mut c_void),
+        "cuMemFree" => Some(cuMemFree as *const () as *mut c_void),
+        "cuMemcpyHtoD" => Some(cuMemcpyHtoD as *const () as *mut c_void),
+        "cuMemcpyDtoH" => Some(cuMemcpyDtoH as *const () as *mut c_void),
+        "cuMemcpyDtoD" => Some(cuMemcpyDtoD as *const () as *mut c_void),
+        "cuGetErrorName" => Some(cuGetErrorName as *const () as *mut c_void),
+        "cuGetErrorString" => Some(cuGetErrorString as *const () as *mut c_void),
+        _ => None,
+    }
+}

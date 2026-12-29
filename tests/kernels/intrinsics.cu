@@ -2,6 +2,7 @@
 // warp shuffles / votes, integer intrinsics, fp16/bf16 conversions (exhaustive over the 16-bit domain plus
 // rounding ties), atomics under contention, libm-style math with ULP bounds, shared memory + barriers.
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
@@ -601,13 +602,417 @@ static void test_ptx_pack_fp4_pdl() {
   CK(cudaFree(de2)); CK(cudaFree(dpk)); CK(cudaFree(dq)); CK(cudaFree(dcv));
 }
 
+// ------------------------------------------------------------------ double atomics (device + shared)
+__global__ void atomic_f64_kernel(double* g_sum, double* g_bins, double* g_old_sum, double* g_shared_out) {
+  __shared__ double s_bins[8];
+  if (threadIdx.x < 8) s_bins[threadIdx.x] = 0.0;
+  __syncthreads();
+
+  const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int bin = threadIdx.x & 7;
+  // Use exact binary64 dyadic values so summation is associative regardless of scheduling order.
+  const double v = (double)(1 + (gid & 15)) * 0.125;
+  double old = atomicAdd(g_sum, v);
+  atomicAdd(g_bins + (gid & 7), v);
+  atomicAdd(g_old_sum, old);
+  atomicAdd(&s_bins[bin], v);
+  __syncthreads();
+
+  if (threadIdx.x < 8) g_shared_out[blockIdx.x * 8 + threadIdx.x] = s_bins[threadIdx.x];
+}
+
+static void test_atomic_f64() {
+  const int blocks = 16, threads = 128, n = blocks * threads;
+  double *g_sum, *g_bins, *g_old_sum, *g_shared;
+  CK(cudaMalloc(&g_sum, sizeof(double)));
+  CK(cudaMalloc(&g_bins, 8 * sizeof(double)));
+  CK(cudaMalloc(&g_old_sum, sizeof(double)));
+  CK(cudaMalloc(&g_shared, blocks * 8 * sizeof(double)));
+  CK(cudaMemset(g_sum, 0, sizeof(double)));
+  CK(cudaMemset(g_bins, 0, 8 * sizeof(double)));
+  CK(cudaMemset(g_old_sum, 0, sizeof(double)));
+  CK(cudaMemset(g_shared, 0, blocks * 8 * sizeof(double)));
+
+  atomic_f64_kernel<<<blocks, threads>>>(g_sum, g_bins, g_old_sum, g_shared);
+
+  double h_sum = 0.0, h_old_sum = 0.0, h_bins[8] = {};
+  std::vector<double> h_shared(blocks * 8);
+  CK(cudaMemcpy(&h_sum, g_sum, sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&h_old_sum, g_old_sum, sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_bins, g_bins, 8 * sizeof(double), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_shared.data(), g_shared, blocks * 8 * sizeof(double), cudaMemcpyDeviceToHost));
+
+  double want_sum = 0.0, want_bins[8] = {};
+  std::vector<double> want_shared(blocks * 8, 0.0);
+  for (int b = 0; b < blocks; ++b) {
+    for (int t = 0; t < threads; ++t) {
+      const int gid = b * threads + t;
+      const double v = (double)(1 + (gid & 15)) * 0.125;
+      want_sum += v;
+      want_bins[gid & 7] += v;
+      want_shared[b * 8 + (t & 7)] += v;
+    }
+  }
+
+  int bad = 0;
+  if (h_sum != want_sum) { fprintf(stderr, "    f64 g_sum got %.17g want %.17g\n", h_sum, want_sum); ++bad; }
+  for (int i = 0; i < 8; ++i) {
+    if (h_bins[i] != want_bins[i]) { fprintf(stderr, "    f64 bin[%d] got %.17g want %.17g\n", i, h_bins[i], want_bins[i]); ++bad; }
+  }
+  for (int i = 0; i < blocks * 8; ++i) {
+    if (h_shared[i] != want_shared[i]) { if (bad < 4) fprintf(stderr, "    f64 shared[%d] got %.17g want %.17g\n", i, h_shared[i], want_shared[i]); ++bad; }
+  }
+  // Old values returned by atomicAdd must be strictly in [0, want_sum) and their sum must be positive.
+  if (!(h_old_sum > 0.0 && h_old_sum < want_sum * (double)n)) {
+    fprintf(stderr, "    f64 old_sum out of range: %.17g\n", h_old_sum);
+    ++bad;
+  }
+  report("atomicAdd(double*) device + shared", bad, 1 + 8 + blocks * 8 + 1);
+  CK(cudaFree(g_sum)); CK(cudaFree(g_bins)); CK(cudaFree(g_old_sum)); CK(cudaFree(g_shared));
+}
+
+// ------------------------------------------------------------------ CUtensorMap + driver entry point query
+__global__ void tmap_param_kernel(const __grid_constant__ CUtensorMap tmap, uint64_t* out) {
+  if (threadIdx.x < 16) out[threadIdx.x] = tmap.opaque[threadIdx.x];
+}
+
+static void test_driver_entry_points_and_tmap() {
+  static_assert(CU_TENSOR_MAP_NUM_QWORDS == 16, "CU_TENSOR_MAP_NUM_QWORDS must be 16");
+  static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap must be 128 bytes");
+  static_assert(alignof(CUtensorMap) == 64, "CUtensorMap must be 64-byte aligned");
+  static_assert(cudaSharedmemCarveoutDefault == -1 && cudaSharedmemCarveoutMaxL1 == 0 &&
+                cudaSharedmemCarveoutMaxShared == 100, "cudaSharedCarveout enum values");
+
+  int bad = 0;
+  // Query an implemented driver entry point and call it.
+  void* fn = nullptr;
+  cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+  CK(cudaGetDriverEntryPointByVersion("cuDriverGetVersion", &fn, 12000, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSuccess || fn == nullptr) {
+    ++bad;
+  } else {
+    using PFN_cuDriverGetVersion = CUresult (*)(int*);
+    int ver = 0;
+    if (reinterpret_cast<PFN_cuDriverGetVersion>(fn)(&ver) != CUDA_SUCCESS || ver < 12000) ++bad;
+  }
+
+  // Unsupported symbol returns cudaSuccess with SymbolNotFound and nullptr.
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fn, 12000, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSymbolNotFound || fn != nullptr) ++bad;
+
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &fn, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointSymbolNotFound || fn != nullptr) ++bad;
+
+  // Version higher than reported driver version returns VersionNotSufficent.
+  fn = reinterpret_cast<void*>(0x1);
+  status = cudaDriverEntryPointSuccess;
+  CK(cudaGetDriverEntryPointByVersion("cuDriverGetVersion", &fn, 99999, cudaEnableDefault, &status));
+  if (status != cudaDriverEntryPointVersionNotSufficent || fn != nullptr) ++bad;
+
+  // Direct call to cuTensorMapEncodeTiled returns CUDA_ERROR_NOT_SUPPORTED.
+  CUtensorMap tmap{};
+  cuuint64_t gdim[2] = {64, 64}, gstr[1] = {64};
+  cuuint32_t bdim[2] = {16, 16}, estr[2] = {1, 1};
+  if (cuTensorMapEncodeTiled(&tmap, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, nullptr, gdim, gstr, bdim, estr,
+                             CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                             CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != 801) {
+    ++bad;
+  }
+
+  // Passing const __grid_constant__ CUtensorMap by value to a kernel preserves its 16 uint64_t words.
+  for (int i = 0; i < 16; ++i) tmap.opaque[i] = 0x1122334455667700ull + (uint64_t)i;
+  uint64_t* dout = nullptr;
+  CK(cudaMalloc(&dout, 16 * sizeof(uint64_t)));
+  tmap_param_kernel<<<1, 32>>>(tmap, dout);
+  uint64_t got[16] = {};
+  CK(cudaMemcpy(got, dout, 16 * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 16; ++i) if (got[i] != tmap.opaque[i]) ++bad;
+  CK(cudaFree(dout));
+
+  report("driver entry points + CUtensorMap", bad, 5 + 16);
+}
+
+// ------------------------------------------------------------------ atomicInc / atomicDec (device + shared)
+__global__ void atomic_wrap_kernel(unsigned int* g_inc, unsigned int* g_dec, unsigned int* g_inc_hist,
+                                   unsigned int* g_dec_hist, unsigned int* g_oob_inc, unsigned int* g_oob_dec,
+                                   unsigned int* g_oob_res, unsigned int* g_shared_out) {
+  __shared__ unsigned int s_inc;
+  __shared__ unsigned int s_dec;
+  if (threadIdx.x == 0) { s_inc = 0u; s_dec = 3u; }
+  __syncthreads();
+
+  unsigned int oi = atomicInc(g_inc, 3u);
+  unsigned int od = atomicDec(g_dec, 3u);
+  atomicAdd(&g_inc_hist[oi & 3u], 1u);
+  atomicAdd(&g_dec_hist[od & 3u], 1u);
+
+  unsigned int soi = atomicInc(&s_inc, 3u);
+  unsigned int sod = atomicDec(&s_dec, 3u);
+  atomicAdd(&g_shared_out[soi & 3u], 1u);
+  atomicAdd(&g_shared_out[4u + (sod & 3u)], 1u);
+
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    g_oob_res[0] = atomicInc(g_oob_inc, 3u); // old=10 >= 3 -> stores 0, returns 10
+    g_oob_res[1] = *g_oob_inc;
+    g_oob_res[2] = atomicDec(g_oob_dec, 3u); // old=10 > 3 -> stores 3, returns 10
+    g_oob_res[3] = *g_oob_dec;
+  }
+}
+
+static void test_atomic_inc_dec() {
+  const unsigned int blocks = 16, threads = 128, n = blocks * threads; // 2048 = 512 * 4
+  unsigned int *g_inc, *g_dec, *g_inc_hist, *g_dec_hist, *g_oob_inc, *g_oob_dec, *g_oob_res, *g_shared;
+  CK(cudaMalloc(&g_inc, 4)); CK(cudaMalloc(&g_dec, 4));
+  CK(cudaMalloc(&g_inc_hist, 16)); CK(cudaMalloc(&g_dec_hist, 16));
+  CK(cudaMalloc(&g_oob_inc, 4)); CK(cudaMalloc(&g_oob_dec, 4));
+  CK(cudaMalloc(&g_oob_res, 16)); CK(cudaMalloc(&g_shared, 32));
+  unsigned int z = 0u, three = 3u, ten = 10u;
+  CK(cudaMemcpy(g_inc, &z, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(g_dec, &three, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(g_inc_hist, 0, 16)); CK(cudaMemset(g_dec_hist, 0, 16));
+  CK(cudaMemcpy(g_oob_inc, &ten, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(g_oob_dec, &ten, 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(g_oob_res, 0, 16)); CK(cudaMemset(g_shared, 0, 32));
+
+  atomic_wrap_kernel<<<blocks, threads>>>(g_inc, g_dec, g_inc_hist, g_dec_hist, g_oob_inc, g_oob_dec, g_oob_res, g_shared);
+
+  unsigned int h_inc = 99u, h_dec = 99u, h_ih[4] = {}, h_dh[4] = {}, h_oob[4] = {}, h_sh[8] = {};
+  CK(cudaMemcpy(&h_inc, g_inc, 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&h_dec, g_dec, 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_ih, g_inc_hist, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_dh, g_dec_hist, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_oob, g_oob_res, 16, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_sh, g_shared, 32, cudaMemcpyDeviceToHost));
+
+  int bad = 0;
+  if (h_inc != 0u) ++bad;
+  if (h_dec != 3u) ++bad;
+  for (int i = 0; i < 4; ++i) {
+    if (h_ih[i] != n / 4) ++bad;
+    if (h_dh[i] != n / 4) ++bad;
+    if (h_sh[i] != n / 4) ++bad;
+    if (h_sh[4 + i] != n / 4) ++bad;
+  }
+  if (h_oob[0] != 10u || h_oob[1] != 0u || h_oob[2] != 10u || h_oob[3] != 3u) ++bad;
+  report("atomicInc/atomicDec device + shared", bad, 2 + 16 + 4);
+  CK(cudaFree(g_inc)); CK(cudaFree(g_dec)); CK(cudaFree(g_inc_hist)); CK(cudaFree(g_dec_hist));
+  CK(cudaFree(g_oob_inc)); CK(cudaFree(g_oob_dec)); CK(cudaFree(g_oob_res)); CK(cudaFree(g_shared));
+}
+
+// ------------------------------------------------------------------ __syncthreads_count/_and/_or
+__global__ void syncthreads_red_kernel(const int* preds, int* out_per_thread, int* out_loop, int iters) {
+  const int bs = (int)(blockDim.x * blockDim.y * blockDim.z);
+  const int t = (int)((threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x);
+  const int g = (int)blockIdx.x * bs + t;
+  const int p = preds[g];
+  const int c = __syncthreads_count(p);
+  const int a = __syncthreads_and(p);
+  const int o = __syncthreads_or(p);
+  out_per_thread[g * 3 + 0] = c;
+  out_per_thread[g * 3 + 1] = a;
+  out_per_thread[g * 3 + 2] = o;
+  for (int it = 0; it < iters; ++it) {
+    int lp = 0;
+    if (it == 0) lp = ((t % 3) == 0) ? -(it + 5) : 0;
+    else if (it == 1) lp = 42;
+    else if (it == 2) lp = 0;
+    else lp = (t == bs - 1) ? -1 : 0;
+    int lc = __syncthreads_count(lp);
+    int la = __syncthreads_and(lp);
+    int lo = __syncthreads_or(lp);
+    const int base = ((int)blockIdx.x * iters + it) * bs * 3 + t * 3;
+    out_loop[base + 0] = lc;
+    out_loop[base + 1] = la;
+    out_loop[base + 2] = lo;
+  }
+}
+
+__global__ void syncthreads_red_spill_kernel(int* out) {
+  extern __shared__ int s[];
+  const int t = (int)threadIdx.x;
+  s[t] = (t & 1) ? -3 : 0;
+  int c = __syncthreads_count(s[t]);
+  int a = __syncthreads_and(s[t]);
+  int o = __syncthreads_or(s[t]);
+  out[t * 3 + 0] = c;
+  out[t * 3 + 1] = a;
+  out[t * 3 + 2] = o;
+}
+
+static void test_syncthreads_red() {
+  int bad = 0, total = 0;
+  const int iters = 4;
+  auto run_shape = [&](int grid, dim3 block) {
+    const int bs = (int)(block.x * block.y * block.z);
+    const int n = grid * bs;
+    std::vector<int> h_preds(n, 0);
+    for (int b = 0; b < grid; ++b) {
+      for (int t = 0; t < bs; ++t) {
+        int v = 0;
+        if (b % 4 == 0) v = 0;                               // all false
+        else if (b % 4 == 1) v = (t & 1) ? -7 : 42;          // all true (non-1 & negative)
+        else if (b % 4 == 2) v = (t == bs - 1) ? 99 : 0;     // single last thread true
+        else v = (t < bs / 2) ? (t + 1) : 0;                 // partial true
+        h_preds[b * bs + t] = v;
+      }
+    }
+    int *d_preds, *d_out, *d_loop;
+    CK(cudaMalloc(&d_preds, (size_t)n * sizeof(int)));
+    CK(cudaMalloc(&d_out, (size_t)n * 3 * sizeof(int)));
+    CK(cudaMalloc(&d_loop, (size_t)grid * iters * bs * 3 * sizeof(int)));
+    CK(cudaMemcpy(d_preds, h_preds.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice));
+    syncthreads_red_kernel<<<grid, block>>>(d_preds, d_out, d_loop, iters);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    std::vector<int> h_out((size_t)n * 3), h_loop((size_t)grid * iters * bs * 3);
+    CK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_loop.data(), d_loop, h_loop.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < grid; ++b) {
+      int exp_c = 0;
+      for (int t = 0; t < bs; ++t) if (h_preds[b * bs + t] != 0) ++exp_c;
+      int exp_a = (exp_c == bs) ? 1 : 0;
+      int exp_o = (exp_c > 0) ? 1 : 0;
+      for (int t = 0; t < bs; ++t) {
+        const int idx = (b * bs + t) * 3;
+        bad += (h_out[idx + 0] != exp_c);
+        bad += ((h_out[idx + 1] != 0) != (exp_a != 0));
+        bad += ((h_out[idx + 2] != 0) != (exp_o != 0));
+        total += 3;
+      }
+      for (int it = 0; it < iters; ++it) {
+        int ec = 0;
+        if (it == 0) ec = (bs + 2) / 3;
+        else if (it == 1) ec = bs;
+        else if (it == 2) ec = 0;
+        else ec = 1;
+        int ea = (ec == bs) ? 1 : 0;
+        int eo = (ec > 0) ? 1 : 0;
+        for (int t = 0; t < bs; ++t) {
+          const int base = (b * iters + it) * bs * 3 + t * 3;
+          bad += (h_loop[base + 0] != ec);
+          bad += ((h_loop[base + 1] != 0) != (ea != 0));
+          bad += ((h_loop[base + 2] != 0) != (eo != 0));
+          total += 3;
+        }
+      }
+    }
+    CK(cudaFree(d_preds)); CK(cudaFree(d_out)); CK(cudaFree(d_loop));
+  };
+  run_shape(4, dim3(128));
+  run_shape(4, dim3(37));
+  run_shape(2, dim3(1));
+  run_shape(4, dim3(3, 5, 7));
+
+  // Verify __syncthreads_count/_and/_or in the spill build (>32 KB dynamic smem).
+  int* d_spill;
+  CK(cudaMalloc(&d_spill, 64 * 3 * sizeof(int)));
+  CK(cudaFuncSetAttribute(syncthreads_red_spill_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
+  syncthreads_red_spill_kernel<<<1, 64, 64 * 1024>>>(d_spill);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+  std::vector<int> h_spill(64 * 3);
+  CK(cudaMemcpy(h_spill.data(), d_spill, h_spill.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int t = 0; t < 64; ++t) {
+    bad += (h_spill[t * 3 + 0] != 32);
+    bad += (h_spill[t * 3 + 1] != 0);
+    bad += (h_spill[t * 3 + 2] == 0);
+    total += 3;
+  }
+  CK(cudaFree(d_spill));
+  report("__syncthreads_count/_and/_or (1D/3D/partial/loop/spill)", bad, total);
+}
+
+// ------------------------------------------------------------------ dynamic shared memory opt-in (>48 KB)
+__global__ void dyn_smem_optin_kernel(int* out, int n_ints) {
+  extern __shared__ int s[];
+  for (int i = (int)threadIdx.x; i < n_ints; i += (int)blockDim.x) s[i] = i + 1;
+  __syncthreads();
+  out[threadIdx.x] = s[threadIdx.x] + s[n_ints - 1 - threadIdx.x];
+}
+
+__global__ void static_plus_dyn_smem_kernel(int* out) {
+  __shared__ int fixed[4096]; // 16 KB static
+  extern __shared__ int dyn[];
+  const int t = (int)threadIdx.x;
+  fixed[t] = t + 10;
+  dyn[t] = t + 20;
+  __syncthreads();
+  out[t] = fixed[t] + dyn[t];
+}
+
+static void test_dyn_smem_optin() {
+  int bad = 0, total = 0;
+  int* d;
+  CK(cudaMalloc(&d, 256 * sizeof(int)));
+  std::vector<int> h(256);
+
+  // 1. Launch >48 KB without opt-in must fail with cudaErrorInvalidValue and leave output untouched.
+  CK(cudaMemset(d, 0x55, 256 * sizeof(int)));
+  dyn_smem_optin_kernel<<<1, 256, 64 * 1024>>>(d, 64 * 1024 / (int)sizeof(int));
+  cudaError_t e = cudaGetLastError();
+  bad += (e != cudaErrorInvalidValue); ++total;
+  bad += (cudaDeviceSynchronize() != cudaSuccess); ++total;
+  CK(cudaMemcpy(h.data(), d, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 256; ++i) { bad += (h[i] != 0x55555555); ++total; }
+
+  // 2. Launch at default 48 KB limit without opt-in must succeed.
+  const int n48 = 48 * 1024 / (int)sizeof(int);
+  dyn_smem_optin_kernel<<<1, 256, 48 * 1024>>>(d, n48);
+  bad += (cudaGetLastError() != cudaSuccess); ++total;
+  bad += (cudaDeviceSynchronize() != cudaSuccess); ++total;
+  CK(cudaMemcpy(h.data(), d, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 256; ++i) { bad += (h[i] != n48 + 1); ++total; }
+
+  // 3. Static (16 KB) + dynamic (40 KB) > 48 KB without opt-in must fail; 32 KB dynamic must succeed.
+  CK(cudaMemset(d, 0x33, 256 * sizeof(int)));
+  static_plus_dyn_smem_kernel<<<1, 256, 40 * 1024>>>(d);
+  bad += (cudaGetLastError() != cudaErrorInvalidValue); ++total;
+  bad += (cudaDeviceSynchronize() != cudaSuccess); ++total;
+  CK(cudaMemcpy(h.data(), d, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 256; ++i) { bad += (h[i] != 0x33333333); ++total; }
+
+  static_plus_dyn_smem_kernel<<<1, 256, 32 * 1024>>>(d);
+  bad += (cudaGetLastError() != cudaSuccess); ++total;
+  bad += (cudaDeviceSynchronize() != cudaSuccess); ++total;
+  CK(cudaMemcpy(h.data(), d, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 256; ++i) { bad += (h[i] != 2 * i + 30); ++total; }
+
+  // 4. Opt in to 64 KB: 64 KB launch must succeed, 96 KB launch must still fail.
+  CK(cudaFuncSetAttribute(dyn_smem_optin_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
+  cudaFuncAttributes fa{};
+  CK(cudaFuncGetAttributes(&fa, dyn_smem_optin_kernel));
+  bad += (fa.maxDynamicSharedSizeBytes != 64 * 1024); ++total;
+
+  const int n64 = 64 * 1024 / (int)sizeof(int);
+  dyn_smem_optin_kernel<<<1, 256, 64 * 1024>>>(d, n64);
+  bad += (cudaGetLastError() != cudaSuccess); ++total;
+  bad += (cudaDeviceSynchronize() != cudaSuccess); ++total;
+  CK(cudaMemcpy(h.data(), d, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 256; ++i) { bad += (h[i] != n64 + 1); ++total; }
+
+  dyn_smem_optin_kernel<<<1, 256, 96 * 1024>>>(d, 96 * 1024 / (int)sizeof(int));
+  bad += (cudaGetLastError() != cudaErrorInvalidValue); ++total;
+
+  CK(cudaFree(d));
+  report("dynamic shared memory >48 KB opt-in enforcement", bad, total);
+}
+
 int main() {
   printf("intrinsics tests\n");
   test_warp();
   test_cvt();
   test_atomics();
+  test_atomic_f64();
+  test_atomic_inc_dec();
+  test_driver_entry_points_and_tmap();
   test_math();
   test_smem();
+  test_syncthreads_red();
+  test_dyn_smem_optin();
   test_int64();
   test_unaligned();
   test_prefetch();

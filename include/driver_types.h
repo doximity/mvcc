@@ -7,8 +7,11 @@
 #include <stdint.h>
 #include <vector_types.h>
 
+#ifndef MVCC_CUUINT_TYPEDEFS
+#define MVCC_CUUINT_TYPEDEFS
 typedef uint32_t cuuint32_t;
 typedef uint64_t cuuint64_t;
+#endif
 
 enum cudaError {
   cudaSuccess = 0,
@@ -151,6 +154,11 @@ enum cudaFuncAttribute {
   cudaFuncAttributeNonPortableClusterSizeAllowed = 14,
   cudaFuncAttributeClusterSchedulingPolicyPreference = 15,
   cudaFuncAttributeMax
+};
+enum cudaSharedCarveout {
+  cudaSharedmemCarveoutDefault = -1,
+  cudaSharedmemCarveoutMaxShared = 100,
+  cudaSharedmemCarveoutMaxL1 = 0
 };
 
 enum cudaDeviceAttr {
@@ -399,6 +407,13 @@ struct cudaMemAccessDesc { struct cudaMemLocation location; int flags; };
 struct cudaMemPoolProps { int allocType; int handleTypes; struct cudaMemLocation location; void* win32SecurityAttributes; size_t maxSize; unsigned short usage; unsigned char reserved[54]; };
 enum cudaMemPoolAttr { cudaMemPoolReuseFollowEventDependencies = 1, cudaMemPoolReuseAllowOpportunistic = 2, cudaMemPoolReuseAllowInternalDependencies = 3, cudaMemPoolAttrReleaseThreshold = 4, cudaMemPoolAttrReservedMemCurrent = 5, cudaMemPoolAttrReservedMemHigh = 6, cudaMemPoolAttrUsedMemCurrent = 7, cudaMemPoolAttrUsedMemHigh = 8 };
 
+enum cudaDeviceP2PAttr {
+  cudaDevP2PAttrPerformanceRank = 1,
+  cudaDevP2PAttrAccessSupported = 2,
+  cudaDevP2PAttrNativeAtomicSupported = 3,
+  cudaDevP2PAttrCudaArrayAccessSupported = 4
+};
+
 struct cudaKernelNodeParams { void* func; struct dim3 gridDim; struct dim3 blockDim; unsigned int sharedMemBytes; void** kernelParams; void** extra; };
 struct cudaMemsetParams { void* dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; };
 struct cudaHostNodeParams { cudaHostFn_t fn; void* userData; };
@@ -421,5 +436,17 @@ typedef struct cudaLaunchConfig_st { struct dim3 gridDim; struct dim3 blockDim; 
 struct cudaChannelFormatDesc { int x, y, z, w; int f; };
 struct cudaResourceDesc { int resType; unsigned char pad[120]; };
 struct cudaTextureDesc { unsigned char pad[128]; };
+
+enum cudaDriverEntryPointQueryResult {
+  cudaDriverEntryPointSuccess = 0,
+  cudaDriverEntryPointSymbolNotFound = 1,
+  cudaDriverEntryPointVersionNotSufficent = 2
+};
+
+enum cudaGetDriverEntryPointFlags {
+  cudaEnableDefault = 0x0,
+  cudaEnableLegacyStream = 0x1,
+  cudaEnablePerThreadDefaultStream = 0x2
+};
 
 #endif // MVCC_DRIVER_TYPES_H

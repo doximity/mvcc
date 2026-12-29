@@ -27,8 +27,11 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
@@ -64,6 +67,7 @@
 #include <llvm/Transforms/Scalar/StructurizeCFG.h>
 #include <llvm/Transforms/Utils/FixIrreducible.h>
 #include <llvm/Transforms/Utils/LoopSimplify.h>
+#include <llvm/Transforms/Utils/UnrollLoop.h>
 #include <llvm/Transforms/Utils/UnifyLoopExits.h>
 #include <llvm/Transforms/Vectorize/LoadStoreVectorizer.h>
 #include <llvm/Transforms/Vectorize/SLPVectorizer.h>
@@ -928,6 +932,15 @@ struct LaunchBoundsRangePass : PassInfoMixin<LaunchBoundsRangePass> {
     out[0] = out[1] = out[2] = 0;
     if (F.hasFnAttribute("nvvm.maxntid")) {
       SmallVector<StringRef, 3> parts; F.getFnAttribute("nvvm.maxntid").getValueAsString().split(parts, ',');
+      if (parts.size() == 1) {
+        // Single-argument __launch_bounds__(N) bounds total threads (ntid.x * ntid.y * ntid.z <= N),
+        // not y == z == 1. Bound each axis by min(archMax, N) so 2D/3D blocks never fold tid.y/z to 0.
+        unsigned v = 0;
+        if (parts[0].getAsInteger(10, v) || !v) return false;
+        static constexpr unsigned kArchMax[3] = {1024, 1024, 64};
+        for (unsigned i = 0; i < 3; i++) out[i] = std::min(v, kArchMax[i]);
+        return true;
+      }
       for (unsigned i = 0; i < 3; i++) { unsigned v = 1; if (i < parts.size() && parts[i].getAsInteger(10, v)) return false; out[i] = i < parts.size() ? v : 1; }
       return out[0] && out[1] && out[2];
     }
@@ -994,6 +1007,92 @@ static bool deconvergeScalarAsm(Function& F, bool& hasMma) {
   return true;
 }
 
+// An MMA accumulator or fragment array (`float acc[16][4]`) stays as a thread-local alloca whenever a small
+// constant-trip-count epilogue/prologue loop indexes it dynamically and missed clang's default unroll threshold.
+// Leaving it in local memory prevents SROA from promoting the accumulator to SSA registers, breaking MMA chains
+// and blocking tensor recovery. Unroll such small constant-trip-count loops so SROA can promote the alloca.
+static bool unrollMmaAllocaLoops(Function& F, FunctionAnalysisManager& FAM) {
+  SmallPtrSet<const Value*, 8> mmaAllocas;
+  for (BasicBlock& BB : F)
+    for (Instruction& I : BB) {
+      auto* CI = dyn_cast<CallInst>(&I);
+      if (!CI || !CI->isInlineAsm()) continue;
+      if (cast<InlineAsm>(CI->getCalledOperand())->getAsmString().find("mma.sync") == std::string::npos) continue;
+      for (Value* arg : CI->args())
+        if (auto* LD = dyn_cast<LoadInst>(arg))
+          if (const Value* obj = getUnderlyingObject(LD->getPointerOperand()); isa<AllocaInst>(obj))
+            mmaAllocas.insert(obj);
+      for (User* U : CI->users())
+        if (auto* EV = dyn_cast<ExtractValueInst>(U))
+          for (User* EU : EV->users())
+            if (auto* ST = dyn_cast<StoreInst>(EU))
+              if (const Value* obj = getUnderlyingObject(ST->getPointerOperand()); isa<AllocaInst>(obj))
+                mmaAllocas.insert(obj);
+    }
+  if (mmaAllocas.empty()) return false;
+
+  bool changed = false;
+  for (int round = 0; round < 16; ++round) {
+    {
+      FunctionPassManager LSFPM;
+      LSFPM.addPass(LoopSimplifyPass());
+      LSFPM.run(F, FAM);
+      FAM.invalidate(F, PreservedAnalyses::none());
+    }
+    auto& DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    auto& LI = FAM.getResult<LoopAnalysis>(F);
+    auto& SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+    auto& AC = FAM.getResult<AssumptionAnalysis>(F);
+    auto& TTI = FAM.getResult<TargetIRAnalysis>(F);
+
+    Loop* target = nullptr;
+    unsigned targetTC = 0;
+    for (Loop* L : LI.getLoopsInPreorder()) {
+      if (!L->isInnermost() || !L->isLoopSimplifyForm()) continue;
+      const unsigned tc = SE.getSmallConstantTripCount(L);
+      if (tc < 2 || tc > 32) continue;
+      bool dynIdx = false;
+      unsigned nInst = 0;
+      for (BasicBlock* BB : L->blocks()) {
+        for (Instruction& I : *BB) {
+          ++nInst;
+          if (auto* GEP = dyn_cast<GetElementPtrInst>(&I))
+            if (!GEP->hasAllConstantIndices() && mmaAllocas.count(getUnderlyingObject(GEP)))
+              dynIdx = true;
+        }
+      }
+      if (!dynIdx || nInst * tc > 4096) continue;
+      target = L;
+      targetTC = tc;
+      break;
+    }
+    if (!target) break;
+    UnrollLoopOptions ULO{};
+    ULO.Count = targetTC;
+    ULO.Force = true;
+    ULO.Runtime = false;
+    ULO.AllowExpensiveTripCount = false;
+    ULO.UnrollRemainder = false;
+    ULO.ForgetAllSCEV = true;
+    ULO.SCEVExpansionBudget = 0;
+    if (UnrollLoop(target, ULO, &LI, &SE, &DT, &AC, &TTI, nullptr, /*PreserveLCSSA=*/false) == LoopUnrollResult::Unmodified)
+      break;
+    changed = true;
+    FAM.invalidate(F, PreservedAnalyses::none());
+  }
+  return changed;
+}
+
+struct UnrollMmaAllocaLoopsPass : PassInfoMixin<UnrollMmaAllocaLoopsPass> {
+  PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM) {
+    if (!isKernel(F) || !unrollMmaAllocaLoops(F, FAM)) return PreservedAnalyses::all();
+    InstCombinePass().run(F, FAM);
+    FAM.invalidate(F, PreservedAnalyses::none());
+    SimplifyCFGPass().run(F, FAM);
+    return PreservedAnalyses::none();
+  }
+};
+
 void normalizeModule(Module& M, const EmitOptions& opts, TensorRecoveryResult& tr) {
   // 1. Force-inline every defined non-kernel function.
   for (Function& F : M) {
@@ -1023,6 +1122,7 @@ void normalizeModule(Module& M, const EmitOptions& opts, TensorRecoveryResult& t
   MPM.addPass(LaunchBoundsRangePass());
   {
     FunctionPassManager FPM;
+    if (opts.tensorRecovery) FPM.addPass(UnrollMmaAllocaLoopsPass());
     FPM.addPass(SROAPass(SROAOptions::ModifyCFG));  // closures of inlined lambdas (a captured shared pointer in an alloca would be an escape to the staging passes)
     FPM.addPass(ScalarizeLocalTablesPass());         // stage-pointer tables indexed by `t % kStages`: SROA cannot, a select chain can
     FPM.addPass(InferAddressSpacesPass(/*flat=*/0));
@@ -1175,6 +1275,7 @@ private:
   bool usesZeroPage = false;     // current kernel references __mvcc_zero (set while emitting the body)
   bool usesLocks = false;        // current kernel uses 64-bit atomics (lock table at [[buffer(4)]])
   bool usesTmem = false;         // current kernel uses Blackwell tcgen05 Tensor Memory (256 KiB per CTA)
+  bool usesBarRed = false;       // current kernel uses __syncthreads_count/_and/_or (threadgroup accumulator)
   bool usesGlobals = false;      // current kernel references the module globals buffer
   std::map<const GlobalVariable*, unsigned> globalOffsets;  // buffered globals -> byte offset in the globals buffer
   const KernelABI* curAbi = nullptr;  // parameter layout while emitting a kernel body
@@ -1461,6 +1562,23 @@ static unsigned intPtrAS(Value* V, SmallPtrSetImpl<Value*>& visited) {
   if (auto* SEL = dyn_cast<SelectInst>(V)) {
     if (!visited.insert(SEL).second) return ~0u;
     return mergeAS(intPtrAS(SEL->getTrueValue(), visited), intPtrAS(SEL->getFalseValue(), visited));
+  }
+  if (auto* BO = dyn_cast<BinaryOperator>(V)) {
+    unsigned op = BO->getOpcode();
+    if (op == Instruction::Add || op == Instruction::Sub ||
+        op == Instruction::And || op == Instruction::Or || op == Instruction::Xor) {
+      if (!visited.insert(BO).second) return ~0u;
+      unsigned a = intPtrAS(BO->getOperand(0), visited);
+      unsigned b = intPtrAS(BO->getOperand(1), visited);
+      if (op == Instruction::Sub) return b == ~0u ? a : ~0u;
+      return mergeAS(a, b);
+    }
+  }
+  if (auto* CI = dyn_cast<CastInst>(V)) {
+    if (isa<ZExtInst>(CI) || isa<TruncInst>(CI) || isa<BitCastInst>(CI)) {
+      if (!visited.insert(CI).second) return ~0u;
+      return intPtrAS(CI->getOperand(0), visited);
+    }
   }
   return ~0u;
 }
@@ -1771,11 +1889,11 @@ void Emitter::layoutSharedMemory(Function& Fn) {
   // deterministic order: by name
   std::vector<const GlobalVariable*> vec(used.begin(), used.end());
   std::sort(vec.begin(), vec.end(), [](auto* a, auto* b) { return a->getName() < b->getName(); });
-  const GlobalVariable* dyn = nullptr;
+  std::vector<const GlobalVariable*> dyns;
   for (auto* GV : vec) {
     Type* VT = GV->getValueType();
     bool isDyn = GV->isDeclaration() || (isa<ArrayType>(VT) && cast<ArrayType>(VT)->getNumElements() == 0);
-    if (isDyn) { if (dyn) fail("more than one extern __shared__ array"); dyn = GV; continue; }
+    if (isDyn) { dyns.push_back(GV); continue; }
     unsigned align = std::max<unsigned>(16, GV->getAlign() ? (unsigned)GV->getAlign()->value() : 16);
     smemStatic = (smemStatic + align - 1) / align * align;
     smemOffsets[GV] = smemStatic;
@@ -1800,13 +1918,13 @@ void Emitter::layoutSharedMemory(Function& Fn) {
     tpScratchOff = smemStatic;
     // Conversions sit where the dynamic object's ring is dead: scratch aliases its first bytes instead of
     // adding to the block's static shared memory.
-    if (!(dyn && Fn.getFnAttribute("mvcc-tp-scratch").getValueAsString() == "dynamic")) smemStatic += tpScratchPerSg * tpScratchSgs;
+    if (!(!dyns.empty() && Fn.getFnAttribute("mvcc-tp-scratch").getValueAsString() == "dynamic")) smemStatic += tpScratchPerSg * tpScratchSgs;
   }
-  if (dyn) { smemOffsets[dyn] = smemStatic; smemDynamic = true; }
+  if (!dyns.empty()) { for (auto* GV : dyns) smemOffsets[GV] = smemStatic; smemDynamic = true; }
 }
 
 void Emitter::emitKernel(Function& Fn) {
-  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false; usesTmem = false;
+  F = &Fn; names.clear(); bbIds.clear(); body.clear(); emitted.clear(); indent = 1; usesZeroPage = false; usesGlobals = false; usesLocks = false; usesTmem = false; usesBarRed = false;
   uniqueRet = nullptr;
   for (BasicBlock& BB : Fn) if (isa<ReturnInst>(BB.getTerminator())) { uniqueRet = &BB; break; }
   curGraphLaunchExecOffsets.clear();
@@ -1961,6 +2079,7 @@ void Emitter::emitKernel(Function& Fn) {
     k += "  if ((__tid.x | __tid.y | __tid.z) == 0u) *__tmem_alloc = 0u;\n";
     k += "  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n";
   }
+  if (usesBarRed) k += "  threadgroup atomic_uint __mvcc_bar_acc;\n";
   k += prologue + decls + body + "}\n\n";
   kernelsOut += k;
   abi.deviceGraphLaunchExecOffsets = std::move(curGraphLaunchExecOffsets);
@@ -2552,6 +2671,15 @@ void Emitter::emitInst(Instruction& I) {
       set(atomic64(A->getPointerOperand(), code, v, "0ul", "nullptr"));
       return;
     }
+    if (T->isDoubleTy()) {
+      bool sub = false;
+      if (A->getOperation() == AtomicRMWInst::FAdd) sub = false;
+      else if (A->getOperation() == AtomicRMWInst::FSub) sub = true;
+      else fail("float atomic on " + ty(T));
+      usedHelpers.insert("atomic64"); usedHelpers.insert("f64"); usesLocks = true;
+      set("__mvcc_atomic_f64(__mvcc_locks, (" + asSpace(ptrAS(A->getPointerOperand())) + " ulong*)(" + val(A->getPointerOperand()) + "), " + v + ", " + (sub ? "true" : "false") + ")");
+      return;
+    }
     switch (A->getOperation()) {
       case AtomicRMWInst::Xchg: op = "atomic_exchange_explicit"; break;
       case AtomicRMWInst::Add: op = "atomic_fetch_add_explicit"; break;
@@ -2570,6 +2698,12 @@ void Emitter::emitInst(Instruction& I) {
         usedHelpers.insert("atomic_fmaxmin");
         std::string fn = A->getOperation() == AtomicRMWInst::FMax ? "__mvcc_atomic_fmax" : "__mvcc_atomic_fmin";
         set(fn + "(" + atomicPtr(A->getPointerOperand(), T, false, false) .substr(0) + ", " + v + ")");
+        return;
+      }
+      case AtomicRMWInst::UIncWrap: case AtomicRMWInst::UDecWrap: {
+        usedHelpers.insert("atomic_wrap");
+        std::string fn = A->getOperation() == AtomicRMWInst::UIncWrap ? "__mvcc_atomic_uinc_wrap" : "__mvcc_atomic_udec_wrap";
+        set(fn + "(" + atomicPtr(A->getPointerOperand(), T, false, false) + ", " + v + ")");
         return;
       }
       default: fail("unsupported atomicrmw operation");
@@ -3090,6 +3224,33 @@ void Emitter::emitIntrinsic(CallInst& CI, StringRef name) {
   auto sr = sregs.find(name.str());
   if (sr != sregs.end()) { set(sr->second); return; }
 
+  if (name.starts_with("llvm.nvvm.barrier.cta.red.") ||
+      name == "llvm.nvvm.barrier0.popc" || name == "llvm.nvvm.barrier0.and" || name == "llvm.nvvm.barrier0.or") {
+    const bool isPopc = name.contains(".popc");
+    const bool isAnd  = name.contains(".and");
+    const bool isOr   = name.contains(".or");
+    if (!isPopc && !isAnd && !isOr) fail("unsupported intrinsic: " + name.str());
+    usesBarRed = true;
+    Value* predV = CI.getArgOperand(CI.arg_size() - 1);
+    std::string pred = predV->getType()->isIntegerTy(1) ? val(predV) : ("(" + val(predV) + " != 0u)");
+    line("{ bool __bp = " + pred + ";");
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);");
+    line("  if ((__tid.x | __tid.y | __tid.z) == 0u) atomic_store_explicit(&__mvcc_bar_acc, " + std::string(isAnd ? "1u" : "0u") + ", memory_order_relaxed);");
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup);");
+    if (isPopc) {
+      line("  uint __bc = simd_sum(__bp ? 1u : 0u);");
+      line("  if (__lane == 0u && __bc != 0u) atomic_fetch_add_explicit(&__mvcc_bar_acc, __bc, memory_order_relaxed);");
+    } else if (isAnd) {
+      line("  if (!simd_all(__bp) && __lane == 0u) atomic_store_explicit(&__mvcc_bar_acc, 0u, memory_order_relaxed);");
+    } else {
+      line("  if (simd_any(__bp) && __lane == 0u) atomic_store_explicit(&__mvcc_bar_acc, 1u, memory_order_relaxed);");
+    }
+    line("  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }");
+    std::string resE = "atomic_load_explicit(&__mvcc_bar_acc, memory_order_relaxed)";
+    if (T->isIntegerTy(1)) resE = "(" + resE + " != 0u)";
+    set(resE);
+    return;
+  }
   if (name.starts_with("llvm.nvvm.barrier") || name == "llvm.nvvm.barrier0" || name.starts_with("llvm.nvvm.bar.sync")) {
     line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); return;
   }
@@ -3169,6 +3330,21 @@ void Emitter::emitIntrinsic(CallInst& CI, StringRef name) {
   if (name.starts_with("llvm.nvvm.ptr.")) { set(arg(0)); return; }  // address space no-ops after normalization
   if (name == "llvm.nvvm.nanosleep") { return; }
   if (name.starts_with("llvm.nvvm.atomic.load.add.f32")) { set("atomic_fetch_add_explicit(" + atomicPtr(CI.getArgOperand(0), T, false, true) + ", " + arg(1) + ", memory_order_relaxed)"); return; }
+  if (name.starts_with("llvm.nvvm.atomic.load.add.f64")) {
+    usedHelpers.insert("atomic64"); usedHelpers.insert("f64"); usesLocks = true;
+    set("__mvcc_atomic_f64(__mvcc_locks, (" + asSpace(ptrAS(CI.getArgOperand(0))) + " ulong*)(" + arg(0) + "), " + arg(1) + ", false)");
+    return;
+  }
+  if (name.starts_with("llvm.nvvm.atomic.load.inc.32")) {
+    usedHelpers.insert("atomic_wrap");
+    set("__mvcc_atomic_uinc_wrap(" + atomicPtr(CI.getArgOperand(0), T, false, false) + ", " + arg(1) + ")");
+    return;
+  }
+  if (name.starts_with("llvm.nvvm.atomic.load.dec.32")) {
+    usedHelpers.insert("atomic_wrap");
+    set("__mvcc_atomic_udec_wrap(" + atomicPtr(CI.getArgOperand(0), T, false, false) + ", " + arg(1) + ")");
+    return;
+  }
   if (name.starts_with("llvm.nvvm.isspacep.shared")) { set("false"); return; }  // after IAS this only remains for genuinely generic pointers which we treat as device
   if (name.starts_with("llvm.nvvm.isspacep.global")) { set("true"); return; }
 
@@ -3886,8 +4062,93 @@ void Emitter::emitInlineAsm(CallInst& CI) {
       line(guard + outLV(reg(in.ops[0])) + " = " + e + ";");
       continue;
     }
-    if (m == "bar" || m == "barrier") { line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); continue; }
+    if ((m == "bar" || m == "barrier") && !in.hasMod("red")) { line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"); continue; }
     if (m == "membar" || m == "fence") { line("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);"); continue; }
+    if (m == "atom" && (in.hasMod("inc") || in.hasMod("dec") || in.hasMod("add")) &&
+        (in.hasMod("u32") || in.hasMod("s32")) &&
+        in.ops.size() == 3 && in.ops[1].kind == PtxOperand::Mem) {
+      const bool rel = in.hasMod("acq_rel") || in.hasMod("release");
+      const bool acq = in.hasMod("acq_rel") || in.hasMod("acquire");
+      const std::string base = in.hasMod("shared")
+          ? memSharedPtr(in.ops[1])
+          : (in.ops[1].imm
+                 ? ("(" + (in.ops[1].reg >= 0 ? globalPtr((unsigned)in.ops[1].reg) : ("(device uchar*)(ulong)(" + opR(in.ops[1]) + ")")) + " + " + std::to_string(in.ops[1].imm) + ")")
+                 : (in.ops[1].reg >= 0 ? globalPtr((unsigned)in.ops[1].reg) : ("(device uchar*)(ulong)(" + opR(in.ops[1]) + ")")));
+      const std::string aspace = in.hasMod("shared") ? "__MVCC_SMEM" : "device";
+      if (rel) line(guard + "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);");
+      if (in.hasMod("add")) {
+        line(guard + opW(in.ops[0]) + " = atomic_fetch_add_explicit((" + aspace + " atomic_uint*)(" + base + "), (uint)(" + opR(in.ops[2]) + "), memory_order_relaxed);");
+      } else {
+        usedHelpers.insert("atomic_wrap");
+        const char* fn = in.hasMod("inc") ? "__mvcc_atomic_uinc_wrap" : "__mvcc_atomic_udec_wrap";
+        line(guard + opW(in.ops[0]) + " = " + fn + "((" + aspace + " atomic_uint*)(" + base + "), (uint)(" + opR(in.ops[2]) + "));");
+      }
+      if (acq) line(guard + "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);");
+      continue;
+    }
+    if (m == "multimem") {
+      // NVLink SHARP multicast on single-chip unified memory: 1-member multicast group reduces to
+      // coherent device atomic / load / store.
+      const bool rel = in.hasMod("release") || in.hasMod("acq_rel");
+      const bool acq = in.hasMod("acquire") || in.hasMod("acq_rel");
+      const std::string fence = "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);";
+      auto mmPtr = [&](const PtxOperand& op) {
+        std::string p = op.reg >= 0 ? globalPtr((unsigned)op.reg) : ("(device uchar*)(ulong)(" + opR(op) + ")");
+        if (op.imm) p = "(" + p + " + " + std::to_string(op.imm) + ")";
+        return p;
+      };
+      auto asU32In = [&](unsigned r) -> std::string {
+        Type* T = (r >= nOut && (r - nOut) < CI.arg_size()) ? CI.getArgOperand(r - nOut)->getType() : nullptr;
+        std::string e = inExpr(r);
+        return (T && T->isFloatTy()) ? ("as_type<uint>((float)(" + e + "))") : ("(uint)(" + e + ")");
+      };
+      auto fromU32Out = [&](unsigned r, const std::string& e) -> std::string {
+        Type* RT = CI.getType();
+        Type* T = RT->isStructTy() ? (r < RT->getStructNumElements() ? RT->getStructElementType(r) : nullptr) : RT;
+        return (T && T->isFloatTy()) ? ("as_type<float>((uint)(" + e + "))") : ("(uint)(" + e + ")");
+      };
+      if (in.hasMod("red") && in.hasMod("add") && (in.hasMod("u32") || in.hasMod("s32")) &&
+          in.ops.size() == 2 && in.ops[0].kind == PtxOperand::Mem) {
+        if (rel) line(guard + fence);
+        line(guard + "(void)atomic_fetch_add_explicit((device atomic_uint*)(" + mmPtr(in.ops[0]) + "), (uint)(" + opR(in.ops[1]) + "), memory_order_relaxed);");
+        if (acq) line(guard + fence);
+        continue;
+      }
+      if (in.hasMod("st") && in.ops.size() == 2 && in.ops[0].kind == PtxOperand::Mem) {
+        usedHelpers.insert("coherent");
+        const std::string p = mmPtr(in.ops[0]);
+        if (rel) line(guard + fence);
+        if (in.ops[1].kind == PtxOperand::Vec) {
+          const unsigned n = (unsigned)in.ops[1].regs.size();
+          const std::string vt = n == 1 ? "uint" : ("uint" + std::to_string(n));
+          std::string e = vt + "(";
+          for (unsigned i = 0; i < n; i++) { if (i) e += ", "; e += asU32In(in.ops[1].regs[i]); }
+          line(guard + "__mvcc_st_coherent((device " + vt + "*)(" + p + "), " + e + "));");
+        } else {
+          std::string v = (in.ops[1].kind == PtxOperand::Reg) ? asU32In((unsigned)in.ops[1].reg) : ("(uint)(" + opR(in.ops[1]) + ")");
+          line(guard + "__mvcc_st_coherent((device uint*)(" + p + "), " + v + ");");
+        }
+        continue;
+      }
+      if (in.hasMod("ld_reduce") && in.ops.size() == 2 && in.ops[1].kind == PtxOperand::Mem) {
+        usedHelpers.insert("coherent");
+        const std::string p = mmPtr(in.ops[1]);
+        if (in.ops[0].kind == PtxOperand::Vec) {
+          const unsigned n = (unsigned)in.ops[0].regs.size();
+          const std::string vt = n == 1 ? "uint" : ("uint" + std::to_string(n));
+          line(guard + "{ " + vt + " __v = __mvcc_ld_coherent((device " + vt + "*)(" + p + "));");
+          for (unsigned i = 0; i < n; i++)
+            line("  " + outLV(in.ops[0].regs[i]) + " = " + fromU32Out(in.ops[0].regs[i], "__v[" + std::to_string(i) + "]") + ";");
+          if (acq) line("  " + fence);
+          line("}");
+        } else {
+          unsigned r = (unsigned)reg(in.ops[0]);
+          line(guard + outLV(r) + " = " + fromU32Out(r, "__mvcc_ld_coherent((device uint*)(" + p + "))") + ";");
+          if (acq) line(guard + fence);
+        }
+        continue;
+      }
+    }
     if (m == "prefetch" || m == "prefetchu") {
       // PTX cache hint. Metal has no L2 prefetch; a discarded volatile device load touches the line
       // so the next consumer can start warm.

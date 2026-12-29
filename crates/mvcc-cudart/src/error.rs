@@ -36,6 +36,7 @@ pub const STREAM_CAPTURE_ISOLATION: CudaError = 905;
 pub const STREAM_CAPTURE_IMPLICIT: CudaError = 906;
 pub const CAPTURED_EVENT: CudaError = 907;
 pub const STREAM_CAPTURE_WRONG_THREAD: CudaError = 908;
+pub const INVALID_CLUSTER_SIZE: CudaError = 912;
 pub const UNKNOWN: CudaError = 999;
 
 thread_local! { static LAST: Cell<CudaError> = const { Cell::new(SUCCESS) }; }
@@ -84,6 +85,7 @@ pub fn name(e: CudaError) -> &'static str {
         STREAM_CAPTURE_IMPLICIT => "cudaErrorStreamCaptureImplicit",
         CAPTURED_EVENT => "cudaErrorCapturedEvent",
         STREAM_CAPTURE_WRONG_THREAD => "cudaErrorStreamCaptureWrongThread",
+        INVALID_CLUSTER_SIZE => "cudaErrorInvalidClusterSize",
         _ => "cudaErrorUnknown",
     }
 }
@@ -123,6 +125,7 @@ pub fn string(e: CudaError) -> &'static str {
         STREAM_CAPTURE_IMPLICIT => "operation would make the legacy stream depend on a capturing blocking stream",
         CAPTURED_EVENT => "operation not permitted on an event last recorded in a capturing stream",
         STREAM_CAPTURE_WRONG_THREAD => "attempt to terminate a thread-local capture sequence from another thread",
+        INVALID_CLUSTER_SIZE => "invalid cluster size",
         _ => "unknown error",
     }
 }

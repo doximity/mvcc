@@ -209,7 +209,10 @@ class Arena {
   // many nested expansions the question is left unproven (the caller then does not simplify), which is sound; the
   // answer is memoized like any other, so it is deterministic and asked once.
   static constexpr unsigned kGuardExpandLimit = 32;
+  static constexpr unsigned kLogicStepBudget = 1024;
   mutable unsigned guardExpandDepth = 0, guardExpandMax = 0;   // current nesting; the deepest reached (diagnostics)
+  mutable unsigned logicDepth = 0, logicSteps = 0;             // per-query step cap for implies/disjoint
+  mutable bool logicAborted = false;
   struct GuardExpandScope { const Arena& A; explicit GuardExpandScope(const Arena& a) : A(a) { A.guardExpandDepth++; A.guardExpandMax = std::max(A.guardExpandMax, A.guardExpandDepth); noteGuardExpandDepth(A.guardExpandDepth); } ~GuardExpandScope() { A.guardExpandDepth--; } };
   static void noteGuardExpandDepth(unsigned d);
   EP polyConst(Type* ty, int64_t v) { return mkPoly(ty, {{{}, v}}); }

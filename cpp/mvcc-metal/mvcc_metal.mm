@@ -196,6 +196,14 @@ mvccm_cmdbuf_t mvccm_cmdbuf_new(mvccm_queue_t q) {
     return RET([GET(id<MTLCommandQueue>, q) commandBufferWithDescriptor:desc]);
   }
 }
+mvccm_cmdbuf_t mvccm_cmdbuf_new_retained(mvccm_queue_t q) {
+  @autoreleasepool {
+    MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
+    desc.retainedReferences = YES;
+    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    return RET([GET(id<MTLCommandQueue>, q) commandBufferWithDescriptor:desc]);
+  }
+}
 void mvccm_cmdbuf_release(mvccm_cmdbuf_t c) { REL(c); }
 mvccm_encoder_t mvccm_compute_begin(mvccm_cmdbuf_t c) {
   @autoreleasepool {

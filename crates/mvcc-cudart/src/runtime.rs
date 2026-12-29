@@ -35,6 +35,9 @@ fn malloc_budget_frac() -> f64 {
         .unwrap_or(MALLOC_BUDGET_FRAC)
 }
 const FIRST_USER_STREAM: u64 = 16;
+/// Shared memory a block may use without opting in (CUDA's 48 KB); more needs cudaFuncSetAttribute, as on NVIDIA.
+/// Launches above the device's threadgroup memory run from the spill build.
+pub const SMEM_DEFAULT_LIMIT: u32 = 49152;
 /// Most shared memory a block may use through the spill build (sm_90's opt-in limit; cudaDevAttrMaxSharedMemoryPerBlockOptin).
 pub const MAX_SPILL_SMEM: u32 = 232448;
 /// Device-side copies/fills up to this size are done by the CPU when the stream is idle.
@@ -126,6 +129,8 @@ pub enum Op {
     /// an event record node (cudaEventRecordWithFlags(cudaEventRecordExternal) inside a capture): every replay
     /// records the event at this point of the launching stream, so the host can time or wait on it
     EventRecord { ev: u64 },
+    CublasGemm(crate::cublas::CublasGemmOp),
+    CublasGroupedGemm(crate::cublas::CublasGroupedGemmOp),
 }
 pub struct Capture {
     pub origin: u64,
@@ -636,6 +641,73 @@ impl Runtime {
 
     fn resolve_dev(&self, addr: u64) -> Option<Loc> { self.alloc.resolve_device(addr).map(|(a, off)| Loc::from_alloc(a, off)) }
     fn resolve_host(&self, p: usize) -> Option<Loc> { self.alloc.resolve_host(p).map(|(a, off)| Loc::from_alloc(a, off)) }
+    pub fn resolve_any(&self, ptr: u64) -> Option<Loc> {
+        self.resolve_dev(ptr).or_else(|| self.resolve_host(ptr as usize))
+    }
+
+    fn exec_cublas_ops(&mut self, sid: u64, ops: &[crate::cublas::CublasGemmOp]) -> CudaError {
+        if self.failed.is_some() { return ILLEGAL_ADDRESS; }
+        if ops.is_empty() { return SUCCESS; }
+        self.commit(sid);
+        let (wait_val, signal_val) = {
+            let s = self.streams.get_mut(&sid).unwrap();
+            let done = s.fence.value();
+            s.retired.retain(|(v, _)| *v > done);
+            (s.fence_value, s.fence_value + 1)
+        };
+        let cb = {
+            let s = &self.streams[&sid];
+            match crate::cublas::run_batch_on_stream(&self.dev, &s.queue, &s.fence, wait_val, signal_val, ops) {
+                Ok(cb) => Arc::new(cb),
+                Err(_) => return INVALID_VALUE,
+            }
+        };
+        let mut keep = Vec::new();
+        for op in ops { op.push_keepalive(&mut keep); }
+        let s = self.streams.get_mut(&sid).unwrap();
+        s.fence_value = signal_val;
+        if !keep.is_empty() { s.retired.push((s.fence_value, keep)); }
+        s.last_committed = Some(cb);
+        SUCCESS
+    }
+
+    pub fn run_cublas_gemm(&mut self, sid: u64, op: crate::cublas::CublasGemmOp) -> CudaError {
+        if self.failed.is_some() { return ILLEGAL_ADDRESS; }
+        if let Some(sess) = self.streams[&sid].capture {
+            self.capture_push(sess, sid, Op::CublasGemm(op));
+            return SUCCESS;
+        }
+        self.exec_cublas_ops(sid, &[op])
+    }
+
+    pub fn run_cublas_gemm_batch(&mut self, sid: u64, ops: Vec<crate::cublas::CublasGemmOp>) -> CudaError {
+        if self.failed.is_some() { return ILLEGAL_ADDRESS; }
+        if let Some(sess) = self.streams[&sid].capture {
+            for op in ops { self.capture_push(sess, sid, Op::CublasGemm(op)); }
+            return SUCCESS;
+        }
+        self.exec_cublas_ops(sid, &ops)
+    }
+
+    pub fn run_cublas_grouped_gemm(&mut self, sid: u64, gop: crate::cublas::CublasGroupedGemmOp) -> CudaError {
+        if self.failed.is_some() { return ILLEGAL_ADDRESS; }
+        if let Some(sess) = self.streams[&sid].capture {
+            self.capture_push(sess, sid, Op::CublasGroupedGemm(gop));
+            return SUCCESS;
+        }
+        let needs_sync = matches!(gop.a_ptrs, crate::cublas::PtrArraySource::Device(_))
+            || matches!(gop.b_ptrs, crate::cublas::PtrArraySource::Device(_))
+            || matches!(gop.c_ptrs, crate::cublas::PtrArraySource::Device(_));
+        if needs_sync {
+            let rc = self.sync_stream(sid);
+            if rc != SUCCESS { return rc; }
+        }
+        let ops = match crate::cublas::expand_grouped_op(self, &gop) {
+            Ok(v) => v,
+            Err(_) => return INVALID_VALUE,
+        };
+        self.exec_cublas_ops(sid, &ops)
+    }
 
     /// Blit copy between two Metal-backed locations on a stream (or record it during capture).
     fn copy_dev(&mut self, sid: u64, src: &Loc, dst: &Loc, n: u64) {
@@ -790,11 +862,19 @@ impl Runtime {
         Ok((k, kp))
     }
 
+    /// Dynamic shared memory limit for `k`: the opt-in value set by `cudaFuncSetAttribute`, or CUDA's 48 KB default
+    /// minus the kernel's static shared memory footprint.
+    pub fn max_dynamic_smem(&self, k: &KernelRef) -> u32 {
+        let static_floor = self.modules[k.module].static_smem_floor(&k.name);
+        if k.max_dynamic_smem > 0 { k.max_dynamic_smem } else { SMEM_DEFAULT_LIMIT.saturating_sub(static_floor) }
+    }
+
     pub fn launch(&mut self, host_fn: usize, grid: [u32; 3], block: [u32; 3], args: *const *const c_void, smem: u32, sid: u64) -> CudaError {
         if self.failed.is_some() { return ILLEGAL_ADDRESS; }
         let (k, mut kp) = match self.kernel_pipeline(host_fn) { Ok(x) => x, Err(e) => return e };
         let threads = block[0] as u64 * block[1] as u64 * block[2] as u64;
         if threads == 0 || grid.iter().any(|g| *g == 0) { return INVALID_CONFIGURATION; }
+        if smem > self.max_dynamic_smem(&k) { return INVALID_VALUE; }
         // Recovered body reserves conversion scratch (sized for recovered_max_threads) next to static shared
         // memory. A launch that exceeds that thread count, or that no longer fits in threadgroup memory with the
         // scratch, runs the exact twin. Dynamic shared uses the proved footprint (dyn_smem_used / relocate);
@@ -835,7 +915,7 @@ impl Runtime {
         let total_smem = kp.abi.static_smem + smem;
         // Beyond threadgroup memory (or Blackwell tcgen05 Tensor Memory): the spill build keeps the block's shared
         // memory (and 256 KiB TMEM when `tmem` is set) in a slot of a device-memory pool (prelude, "spill build").
-        if total_smem > self.info.max_tg_mem || kp.abi.tmem {
+        if total_smem.saturating_add(kp.static_tg_mem) > self.info.max_tg_mem || kp.abi.tmem {
             if total_smem > MAX_SPILL_SMEM {
                 eprintln!("[MVCC] launch of {} needs {} bytes of shared memory ({} static + {} dynamic); the limit is {}", k.name, total_smem, kp.abi.static_smem, smem, MAX_SPILL_SMEM);
                 return INVALID_VALUE;
@@ -1051,6 +1131,7 @@ impl Runtime {
             Op::Fill { .. } => 2,
             Op::HostFn { .. } => 3,
             Op::EventRecord { .. } => 7,
+            Op::CublasGemm(_) | Op::CublasGroupedGemm(_) => 0,
         }
     }
     pub fn graph_node_get_type(&self, node: *mut std::ffi::c_void, out: *mut i32) -> CudaError {
@@ -1087,7 +1168,9 @@ impl Runtime {
         let new_kp = if func.is_null() {
             None
         } else {
-            Some(match self.kernel_pipeline(func as usize) { Ok((_, kp)) => kp, Err(e) => return e })
+            let (k, kp) = match self.kernel_pipeline(func as usize) { Ok(x) => x, Err(e) => return e };
+            if smem > self.max_dynamic_smem(&k) { return INVALID_VALUE; }
+            Some(kp)
         };
         let Some(e) = self.execs.get_mut(&exec) else { return INVALID_RESOURCE_HANDLE };
         let Op::Kernel { kp, params, grid: g, block: b, tg_mem } = &mut e.ops[idx] else { return INVALID_VALUE };
@@ -1159,6 +1242,8 @@ impl Runtime {
                 }
                 Op::HostFn { f, data } => { let rc = self.launch_host_func(sid, *f, *data); if rc != SUCCESS { return rc; } }
                 Op::EventRecord { ev } => { let rc = self.record_event(*ev, sid); if rc != SUCCESS { return rc; } }
+                Op::CublasGemm(gop) => { let rc = self.exec_cublas_ops(sid, std::slice::from_ref(gop)); if rc != SUCCESS { return rc; } }
+                Op::CublasGroupedGemm(gop) => { let rc = self.run_cublas_grouped_gemm(sid, gop.clone()); if rc != SUCCESS { return rc; } }
             }
         }
         // work after the graph on this stream is ordered after its last level
@@ -1188,6 +1273,8 @@ impl Runtime {
             Op::Fill { n, value, .. } => format!("memset {}B val={}", n, value),
             Op::HostFn { .. } => "host_fn".into(),
             Op::EventRecord { ev, .. } => format!("event_record {}", ev),
+            Op::CublasGemm(g) => format!("cublas_gemm {}x{}x{}", g.m, g.n, g.k),
+            Op::CublasGroupedGemm(g) => format!("cublas_grouped_gemm {} groups", g.groups.len()),
         }
     }
 

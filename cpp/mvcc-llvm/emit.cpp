@@ -1572,6 +1572,7 @@ void runModule(Module& M, const TensorRecoveryOptions& opts, TensorRecoveryResul
     if (F.getName().ends_with("__mvcc_exact")) continue;
     if (done.count(F.getName().str()) || hasTpMma(F) || hasTileMma(F)) {
       const std::string kn = llvm::demangle(F.getName().str());
+      if (hasTpMma(F)) emitFromStir(F, opts, res, kn, kernelMaxThreads(F));
       stir::Program GP = stir::direct::gemm(kn);
       engine::Chosen C = engine::choose(GP);
       std::vector<std::string> schedScratch;
@@ -1718,8 +1719,9 @@ void runModule(Module& M, const TensorRecoveryOptions& opts, TensorRecoveryResul
                         + "; launches " + std::to_string(stepN) + "→" + std::to_string(launches)
                         + (fused && stepN >= 3 * launches ? " cut≥3×" : fused ? " fused=" + std::to_string(fused) : "")
                         + (traffic.empty() ? "" : "; intermediate traffic accounted on-device: " + traffic));
-    // L12 free layout — delete layout-conversion consumers fused away on-graph (SIG: copy-only elementwise)
-    if (Lg.ok) {
+    // L12 free layout — delete layout-conversion consumers fused away on-graph (SIG: copy-only elementwise);
+    // only when an explicit MVCC_GRAPH proves the consumer is not host-visible (never on inferred module order).
+    if (Lg.ok && !graphInferred) {
       std::set<std::string> dropNames;
       for (unsigned idx : consumed)
         if (idx < G.kernels.size()) {
