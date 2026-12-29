@@ -1,8 +1,8 @@
 # mvcc
 
-mvcc compiles and runs CUDA C++ on Apple silicon GPUs. It consists of an `nvcc`-compatible compiler that translates device code to Metal Shading Language, and a CUDA runtime (`libcudart`, `libcuda`, `libnccl` and `libcurand`) built on Metal 4. CUDA programs and CMake projects build and run on a Mac without source changes, within the limits described under [Limitations](#limitations).
+mvcc compiles and runs CUDA C++ on Apple silicon GPUs. It consists of an `nvcc`-compatible compiler that translates device code to Metal Shading Language, and a CUDA runtime (`libcudart`, `libcuda`, `libnccl`, `libcurand`, `libcublas` and `libcublasLt`) built on Metal 4. CUDA programs and CMake projects build and run on a Mac without source changes, within the limits described under [Limitations](#limitations).
 
-No NVIDIA software is involved at build or run time. There is no CUDA toolkit, driver or `ptxas`, and no cuBLAS or other NVIDIA library.
+No NVIDIA software is involved at build or run time. There is no CUDA toolkit, driver or `ptxas`, and no NVIDIA proprietary libraries.
 
 ## Requirements
 
@@ -55,7 +55,7 @@ The driver accepts nvcc's command line, including the options CMake generates. O
 ## Limitations
 
 - mvcc runs only on Apple silicon Macs with macOS 26. It does not bring CUDA to Intel Macs, Linux or Windows, and it does not generate code for NVIDIA GPUs.
-- It implements CUDA C++ and the CUDA runtime, plus Philox4_32_10 from cuRAND (the device API in `curand_kernel.h`, and a host generator in `curand.h` / `libcurand` for that one generator). Programs that use cuBLAS, cuDNN, cuFFT, cuSPARSE, Thrust, TensorRT, or any other cuRAND generator do not build, so frameworks built on those libraries, such as PyTorch's CUDA backend, cannot use mvcc.
+- It implements CUDA C++ and the CUDA runtime, a GEMM-focused clean-room subset of cuBLAS / cuBLASLt (`cublas_v2.h`, `cublasLt.h`, `libcublas` / `libcublasLt`) over Metal / MPSGraph, and Philox4_32_10 from cuRAND (the device API in `curand_kernel.h`, and a host generator in `curand.h` / `libcurand` for that one generator). Programs that use cuDNN, cuFFT, cuSPARSE, Thrust, TensorRT, or unsupported cuBLAS / cuRAND calls do not build, so frameworks built on those libraries, such as PyTorch's CUDA backend, cannot use mvcc.
 - Kernels must be compiled by mvcc's `nvcc`. NVRTC is not provided, PTX and cubin files cannot be loaded at run time, and the driver API covers only devices, contexts and memory.
 - Texture and surface memory are not supported.
 - A Mac has one GPU. `MVCC_DEVICES` presents up to 16 logical devices on it, which is enough to run multi-GPU code paths and NCCL collectives but adds no compute or memory.
@@ -128,14 +128,14 @@ Behavior not listed here should match CUDA on an NVIDIA GPU. If it doesn't, plea
 
 ### Libraries
 
-NVIDIA's libraries (cuBLAS, cuDNN, cuFFT, Thrust and the rest) are not included. `cub/cub.cuh` provides a small subset of CUB, `nccl.h` implements NCCL across logical devices, and cuRAND is Philox4_32_10 only: `curand_init`, `skipahead`, `skipahead_sequence`, `curand`, `curand4`, `curand_uniform`, `curand_uniform4`, `curand_uniform_double`, `curand_normal`, `curand_normal4` and `curand_log_normal` on `curandStatePhilox4_32_10_t`. The host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_PHILOX4_32_10`, seed, offset, `curandGenerate` and `curandGenerateUniform`) follows that same single subsequence. `CURAND_ORDERING_PSEUDO_LEGACY` and every other generator return `CURAND_STATUS_TYPE_ERROR`. A subsequence skips 2^66 outputs, as in the cuRAND device API.
+NVIDIA's libraries (cuDNN, cuFFT, cuSPARSE, Thrust and the rest) are not included. `cublas_v2.h` and `cublasLt.h` provide a clean-room GEMM subset (`cublasSgemm`, `cublasGemmEx`, strided/batched/grouped GEMM, and `cublasLtMatmul` with optional bias/GELU epilogue) backed by Metal / MPSGraph. `cub/cub.cuh` provides a small subset of CUB, `nccl.h` implements NCCL across logical devices, and cuRAND is Philox4_32_10 only: `curand_init`, `skipahead`, `skipahead_sequence`, `curand`, `curand4`, `curand_uniform`, `curand_uniform4`, `curand_uniform_double`, `curand_normal`, `curand_normal4` and `curand_log_normal` on `curandStatePhilox4_32_10_t`. The host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_PHILOX4_32_10`, seed, offset, `curandGenerate` and `curandGenerateUniform`) follows that same single subsequence. `CURAND_ORDERING_PSEUDO_LEGACY` and every other generator return `CURAND_STATUS_TYPE_ERROR`. A subsequence skips 2^66 outputs, as in the cuRAND device API.
 
 ## Supported CUDA surface
 
-- Host API: 134 runtime API and 19 driver API entry points, covering device queries, memory, copies, streams, events, stream capture, host callbacks, occupancy, profiler stubs and clang's registration hooks.
+- Host API: 135 runtime API and 19 driver API entry points, covering device queries, memory, copies, streams, events, stream capture, host callbacks, occupancy, profiler stubs and clang's registration hooks.
 - Device code: 76 `llvm.nvvm.*` intrinsic prefixes and 118 libdevice (`__nv_*`) functions.
-- Inline PTX: 34 instructions, including `mma.sync` (12 f16, bf16, s8, fp8, and block-scaled nvfp4/mxf4 variants), `tcgen05`, `mbarrier`, `ldmatrix`, `cp.async`, `cvta`, `griddepcontrol`, `setp`, `lop3`, `prmt` and `shf`.
-- Headers: `cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cooperative_groups.h`, `cooperative_groups/reduce.h`, `curand.h`, `curand_kernel.h`, `nccl.h`, `cub/cub.cuh`, `mvcc/tile.cuh` and the rest of `include/`.
+- Inline PTX: 36 instructions, including `mma.sync` (12 f16, bf16, s8, fp8, and block-scaled nvfp4/mxf4 variants), `tcgen05`, `mbarrier`, `ldmatrix`, `cp.async`, `cvta`, `griddepcontrol`, `setp`, `lop3`, `prmt`, `shf`, `atom`, and `multimem`.
+- Headers: `cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cooperative_groups.h`, `cooperative_groups/reduce.h`, `cublas_v2.h`, `cublasLt.h`, `library_types.h`, `curand.h`, `curand_kernel.h`, `nccl.h`, `cub/cub.cuh`, `mvcc/tile.cuh` and the rest of `include/`.
 - NCCL: communicators, copy collectives, and AllReduce, Reduce and ReduceScatter (sum or average, on f32 or i32) across the logical devices set by `MVCC_DEVICES`.
 
 Anything outside this surface fails at build time: a missing host API function is a link error, and an unsupported intrinsic, libdevice function or PTX instruction is a compile error that names it. `tools/gen_surface.py` prints the complete list. `tools/gen_diagnostics.py` prints every message the compiler and runtime can produce, with advice on what to do about each one.

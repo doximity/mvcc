@@ -7,6 +7,8 @@
 ___mvcc_autolink_anchor:
 	.long	0
 	.linker_option "-framework", "Metal"
+	.linker_option "-framework", "MetalPerformanceShaders"
+	.linker_option "-framework", "MetalPerformanceShadersGraph"
 	.linker_option "-framework", "Foundation"
 	.linker_option "-framework", "IOKit"
 	.linker_option "-framework", "CoreFoundation"

@@ -43,6 +43,7 @@ mod ffi {
         pub fn mvccm_queue_new(d: H, r: H) -> H;
         pub fn mvccm_queue_release(q: H);
         pub fn mvccm_cmdbuf_new(q: H) -> H;
+        pub fn mvccm_cmdbuf_new_retained(q: H) -> H;
         pub fn mvccm_cmdbuf_release(c: H);
         pub fn mvccm_compute_begin(c: H) -> H;
         pub fn mvccm_compute_set_pipeline(e: H, p: H);
@@ -204,6 +205,7 @@ impl Archive {
 }
 impl Queue {
     pub fn new_cmdbuf(&self) -> CmdBuf { CmdBuf(unsafe { ffi::mvccm_cmdbuf_new(self.0) }) }
+    pub fn new_cmdbuf_retained(&self) -> CmdBuf { CmdBuf(unsafe { ffi::mvccm_cmdbuf_new_retained(self.0) }) }
 }
 impl CmdBuf {
     pub fn compute(&self) -> Encoder { Encoder(unsafe { ffi::mvccm_compute_begin(self.0) }) }

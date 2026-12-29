@@ -70,18 +70,25 @@ ln -sfn libcudart.dylib "$TK/lib64/libnccl.dylib"
 ln -sfn libcudart.dylib "$TK/lib64/libnccl.2.dylib"
 # cuRAND host API (include/curand.h), Philox4_32_10 only. Same dylib; `-lcurand` finds it here.
 ln -sfn libcudart.dylib "$TK/lib64/libcurand.dylib"
+# cuBLAS / cuBLASLt over Metal / MPSGraph (include/cublas_v2.h, include/cublasLt.h).
+ln -sfn libcudart.dylib "$TK/lib64/libcublas.dylib"
+ln -sfn libcudart.dylib "$TK/lib64/libcublas.12.dylib"
+ln -sfn libcudart.dylib "$TK/lib64/libcublasLt.dylib"
+ln -sfn libcudart.dylib "$TK/lib64/libcublasLt.12.dylib"
 
 # static runtime: the rust staticlib plus an object carrying the framework/link dependencies via
 # LC_LINKER_OPTION so `-lcudart_static` alone links.
 TMP="$(mktemp -d)"
 cat > "$TMP/autolink.ll" <<'EOF'
 target triple = "arm64-apple-macosx14.0.0"
-!llvm.linker.options = !{!0, !1, !2, !3, !4}
+!llvm.linker.options = !{!0, !1, !2, !3, !4, !5, !6}
 !0 = !{!"-framework", !"Metal"}
-!1 = !{!"-framework", !"Foundation"}
-!2 = !{!"-framework", !"IOKit"}
-!3 = !{!"-framework", !"CoreFoundation"}
-!4 = !{!"-lc++"}
+!1 = !{!"-framework", !"MetalPerformanceShaders"}
+!2 = !{!"-framework", !"MetalPerformanceShadersGraph"}
+!3 = !{!"-framework", !"Foundation"}
+!4 = !{!"-framework", !"IOKit"}
+!5 = !{!"-framework", !"CoreFoundation"}
+!6 = !{!"-lc++"}
 EOF
 clang -c "$TMP/autolink.ll" -o "$TMP/mvcc_autolink.o" -Wno-override-module
 cp -f "$OUT/libcudart.a" "$TK/lib64/libcudart_static.a"

@@ -71,6 +71,7 @@ void mvccm_free_string(char*);
 mvccm_queue_t mvccm_queue_new(mvccm_device_t, mvccm_residency_t residency_or_null);
 void mvccm_queue_release(mvccm_queue_t);
 mvccm_cmdbuf_t mvccm_cmdbuf_new(mvccm_queue_t);
+mvccm_cmdbuf_t mvccm_cmdbuf_new_retained(mvccm_queue_t);
 void mvccm_cmdbuf_release(mvccm_cmdbuf_t);
 // Ordering model: every buffer is hazard-tracking-untracked (kernels receive raw GPU addresses), so Metal
 // inserts no dependencies on its own. CUDA stream order is rebuilt explicitly: a memory barrier after each

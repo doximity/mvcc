@@ -14,7 +14,7 @@ pub struct Dim3 { pub x: u32, pub y: u32, pub z: u32 }
 static RT: OnceLock<Result<Mutex<Runtime>, CudaError>> = OnceLock::new();
 static STATS_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
+pub(crate) fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
     match RT.get_or_init(|| Runtime::new().map(Mutex::new)) {
         Ok(m) => { let mut g = m.lock(); drain_pending(&mut g); Ok(g) }
         Err(e) => Err(*e),
@@ -24,7 +24,7 @@ fn rt() -> Result<MutexGuard<'static, Runtime>, CudaError> {
 fn with<F: FnOnce(&mut Runtime) -> CudaError>(f: F) -> CudaError {
     match rt() { Ok(mut r) => record(f(&mut r)), Err(e) => record(e) }
 }
-fn sid(r: &Runtime, h: *const c_void) -> Result<u64, CudaError> { r.stream_id(h as usize).ok_or(INVALID_RESOURCE_HANDLE) }
+pub(crate) fn sid(r: &Runtime, h: *const c_void) -> Result<u64, CudaError> { r.stream_id(h as usize).ok_or(INVALID_RESOURCE_HANDLE) }
 
 // ------------------------------------------------------------------ device
 
@@ -95,6 +95,20 @@ fn valid_device(d: c_int) -> bool { d >= 0 && d < device_count() }
     if can.is_null() { return record(INVALID_VALUE); }
     if !valid_device(d) || !valid_device(p) { return record(INVALID_DEVICE); }
     unsafe { *can = (d != p) as c_int };
+    SUCCESS
+}
+#[no_mangle] pub extern "C" fn cudaDeviceGetP2PAttribute(value: *mut c_int, attr: c_int, src: c_int, dst: c_int) -> CudaError {
+    if value.is_null() { return record(INVALID_VALUE); }
+    if !valid_device(src) || !valid_device(dst) { return record(INVALID_DEVICE); }
+    if src == dst { return record(INVALID_DEVICE); }
+    let v = match attr {
+        1 => 1, // cudaDevP2PAttrPerformanceRank
+        2 => 1, // cudaDevP2PAttrAccessSupported
+        3 => 1, // cudaDevP2PAttrNativeAtomicSupported
+        4 => 0, // cudaDevP2PAttrCudaArrayAccessSupported
+        _ => return record(INVALID_VALUE),
+    };
+    unsafe { *value = v };
     SUCCESS
 }
 #[no_mangle] pub extern "C" fn cudaDeviceEnablePeerAccess(p: c_int, _f: u32) -> CudaError {
